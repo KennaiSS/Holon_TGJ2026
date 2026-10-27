@@ -1,0 +1,23 @@
+# Unreal generated files and caches
+/Binaries/
+/DerivedDataCache/
+/Intermediate/
+/Saved/
+/Holon/Binaries/
+/Holon/DerivedDataCache/
+/Holon/Intermediate/
+/Holon/Saved/
+/Holon/Plugins/**/Intermediate/
+
+# IDE-generated files
+.vs/
+.idea/
+*.sln
+*.suo
+*.sdf
+*.opensdf
+*.VC.db
+*.VC.opendb
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user

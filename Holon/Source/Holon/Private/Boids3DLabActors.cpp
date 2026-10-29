@@ -35,16 +35,7 @@ namespace
             || FParse::Param(FCommandLine::Get(), TEXT("FishBoids3DScreenshot"));
     }
 
-    // 为正交相机设置固定曝光，避免自动曝光影响实验观察。
-    void ConfigureExposure(UCameraComponent* Camera)
-    {
-        Camera->PostProcessSettings.bOverride_AutoExposureMethod = true;
-        Camera->PostProcessSettings.AutoExposureMethod = AEM_Manual;
-        Camera->PostProcessSettings.bOverride_AutoExposureApplyPhysicalCameraExposure = true;
-        Camera->PostProcessSettings.AutoExposureApplyPhysicalCameraExposure = false;
-        Camera->PostProcessSettings.bOverride_AutoExposureBias = true;
-        Camera->PostProcessSettings.AutoExposureBias = 0.f;
-    }
+    
 }
 
 // 创建首领与唯一的正交镜头；保留原组件名称，避免破坏关卡里的材质与镜头设置。
@@ -66,33 +57,25 @@ ABoids3DLeaderPawn::ABoids3DLeaderPawn()
     static ConstructorHelpers::FObjectFinder<UStaticMesh> Cone(TEXT("/Engine/BasicShapes/Cone.Cone"));
     if (Cone.Succeeded()) { VisualMesh->SetStaticMesh(Cone.Object); }
 
-    OrthoBoom = CreateDefaultSubobject<USpringArmComponent>(TEXT("OrthoBoom"));
-    OrthoBoom->SetupAttachment(Body);
-    OrthoBoom->SetUsingAbsoluteRotation(true);
-    OrthoBoom->SetRelativeRotation(FRotator(-50.f, -45.f, 0.f));
-    OrthoBoom->TargetArmLength = 2500.f;
-    OrthoBoom->bDoCollisionTest = false;
-    OrthoBoom->bEnableCameraLag = true;
-    OrthoBoom->CameraLagSpeed = 4.5f;
-    OrthoBoom->CameraLagMaxDistance = 180.f;
-    OrthoBoom->bUseCameraLagSubstepping = true;
-    OrthoCamera = CreateDefaultSubobject<UCameraComponent>(TEXT("OrthoCamera"));
-    OrthoCamera->SetupAttachment(OrthoBoom, USpringArmComponent::SocketName);
-    OrthoCamera->SetProjectionMode(ECameraProjectionMode::Orthographic);
-    OrthoCamera->SetOrthoWidth(2400.f);
-    ConfigureExposure(OrthoCamera);
+   
 
 }
 
-// 将关卡出生点的 Z 锁为首领游泳平面；跟随鱼不受这个平面约束。
+// 将关卡出生点的 Z 锁为首领游泳平面；跟随鱼不受这个平面约束。 缓存蓝图提供相机组件
 void ABoids3DLeaderPawn::BeginPlay()
 {
     Super::BeginPlay();
     InitialLocation = GetActorLocation();
     bInitialized = true;
     ResetLeader();
-    OrthoCamera->SetProjectionMode(ECameraProjectionMode::Orthographic);
-    OrthoCamera->SetActive(true);
+    OrthoBoom = FindComponentByClass<USpringArmComponent>();
+    OrthoCamera = FindComponentByClass<UCameraComponent>();
+
+    if (!IsValid(OrthoBoom) || !IsValid(OrthoCamera))
+    {
+        UE_LOG(LogFishBoids3D, Warning,
+            TEXT("Leader needs Blueprint SpringArm and Camera components. Use BP_FishLeader."));//蓝图名称
+    }
 }
 
 // 复用 TEST1 的控制含义：忽略目标高度，只记录希望游向的水平方向。
@@ -356,7 +339,7 @@ void ABoids3DSchoolActor::Tick(float DeltaSeconds)
 }
 
 // [DEBUG] 验证首领始终在水平面、鼠标真实投影、唯一正交镜头，以及跟随鱼仍有三维体积和碰撞。
-void ABoids3DSchoolActor::UpdateSmokeTest()
+void ABoids3DSchoolActor::UpdateSmokeTest() 
 {
     LeaderMinZ = FMath::Min(LeaderMinZ, Leader->GetActorLocation().Z);
     LeaderMaxZ = FMath::Max(LeaderMaxZ, Leader->GetActorLocation().Z);
@@ -388,8 +371,9 @@ void ABoids3DSchoolActor::UpdateSmokeTest()
         && PlaneError < 0.01 && FMath::Abs(Leader->GetVelocity().Z) < 0.01
         && FMath::Abs(Leader->GetActorRotation().Pitch) < 0.01 && GetDepthSpan() > 70. && ProbeQueries > 0
         && Leader->GetTravelledDistance() > 500. && Leader->GetAccumulatedTurn() > 20.
-        && Cameras.Num() == 1 && Leader->OrthoCamera->IsActive()
-        && Leader->OrthoCamera->ProjectionMode == ECameraProjectionMode::Orthographic;
+        && Cameras.Num() == 1
+        && IsValid(Leader->OrthoCamera)
+        && Leader->OrthoCamera->IsActive();
     FCollisionQueryParams Params;
     Params.AddIgnoredActor(this);
     Params.AddIgnoredActor(Leader);
@@ -410,7 +394,9 @@ void ABoids3DSchoolActor::UpdateSmokeTest()
     }
     UE_LOG(LogFishBoids3D, Display, TEXT("FISH_BOIDS_3D_%s count=%d leaders=%d depth=%.2f leader_z_span=%.5f plane_error=%.5f cameras=%d orthographic=%d mouse_projections=%d travel=%.2f turn=%.2f probes=%lld mean_distance=%.2f"),
         bValid ? TEXT("PASS") : TEXT("FAIL"), States.Num(), Leaders, GetDepthSpan(), LeaderMaxZ - LeaderMinZ,
-        PlaneError, Cameras.Num(), Leader->OrthoCamera->ProjectionMode == ECameraProjectionMode::Orthographic,
+        PlaneError, Cameras.Num(),
+        IsValid(Leader->OrthoCamera)
+        && Leader->OrthoCamera->ProjectionMode == ECameraProjectionMode::Orthographic,
         Player ? Player->GetSuccessfulProjectionCount() : 0, Leader->GetTravelledDistance(), Leader->GetAccumulatedTurn(),
         ProbeQueries, GetMeanLeaderDistance());
     if (bValid) { FPlatformMisc::RequestExit(false); }

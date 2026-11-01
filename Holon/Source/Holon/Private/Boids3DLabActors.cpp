@@ -188,7 +188,8 @@ void ABoids3DSchoolActor::ResetSchool()
     States.Reset();
     FishInstances->ClearInstances();
     Directions = FishBoids3D::FibonacciDirections(Environment.DirectionCount);
-    const int32 Count = FMath::Clamp(FishCount, 1, 512);
+    const int32 Count = FMath::Clamp(FishCount, 0, 512);//生成0条鱼
+    NextFishId = Count;//第一条鱼编号为0
     Probes.SetNum(Count);
     NextProbeTime.SetNum(Count);
     AvoidanceSince.Init(-100., Count);
@@ -275,6 +276,9 @@ void ABoids3DSchoolActor::SimulateStep(double Step)
 // 将真实 XYZ 状态写入网格，沿速度方向平滑俯仰；停止时保留原朝向。
 void ABoids3DSchoolActor::UpdateInstances(float DeltaSeconds)
 {
+    if (States.IsEmpty()) {
+        return;
+    }
     TArray<FTransform> Transforms;
     Transforms.Reserve(States.Num());
     const FQuat ConeCorrection = FRotator(-90.f, 0.f, 0.f).Quaternion();
@@ -642,4 +646,114 @@ APawn* ABoids3DGameMode::SpawnDefaultPawnFor_Implementation(AController* NewPlay
         if (!It->GetController() || It->GetController() == NewPlayer) { return *It; }
     }
     return Super::SpawnDefaultPawnFor_Implementation(NewPlayer, StartSpot);
+}
+
+// 在原位置加入一个新成员，同时登记模拟数据和显示实例。
+bool ABoids3DSchoolActor::AddFishToSchool(
+    FVector WorldPosition,
+    FVector WorldDirection,
+    int32& NewFishId)
+{
+    NewFishId = INDEX_NONE;
+
+    UWorld* World = GetWorld();
+
+    // 检查运行环境、输入和容量。
+    if (!World || !World->IsGameWorld() ||
+        !IsValid(Leader) || !IsValid(FishInstances) ||
+        !FishInstances->GetStaticMesh() ||
+        States.Num() >= 512 ||
+        WorldPosition.ContainsNaN() ||
+        WorldDirection.ContainsNaN())
+    {
+        return false;
+    }
+
+    // 显示数量必须与模拟成员数量一致。
+    if (FishInstances->GetInstanceCount() != States.Num())
+    {
+        return false;
+    }
+
+    // 新成员需要处于允许活动的水域内。
+    const FBox Bounds =
+        FishBoids3DEnvironment::CenterBounds(Environment);
+
+    if (!Bounds.IsInsideOrOn(WorldPosition))
+    {
+        return false;
+    }
+
+    // 避免把新鱼放进阻挡物内部。
+    FCollisionQueryParams Params(
+        SCENE_QUERY_STAT(FishRecruitment), false, this);
+    Params.AddIgnoredActor(Leader);
+
+    const float Radius = FMath::Clamp(Environment.Radius, 1.f, 500.f);
+
+    if (World->OverlapBlockingTestByChannel(
+        WorldPosition,
+        FQuat::Identity,
+        ECC_Pawn,
+        FCollisionShape::MakeSphere(Radius),
+        Params))
+    {
+        return false;
+    }
+
+    // 准备新鱼的位置、朝向和初速度。
+    FBoid3DState State;
+    State.Id = NextFishId;
+    State.Position = WorldPosition;
+    State.Forward = WorldDirection.GetSafeNormal();
+
+    if (State.Forward.IsNearlyZero())
+    {
+        State.Forward = Leader->GetActorForwardVector();
+    }
+
+    const double MaxSpeed = FMath::Max(1.0, double(Settings.MaxSpeed));
+    const double MinSpeed =
+        FMath::Clamp(double(Settings.MinSpeed), 0.0, MaxSpeed);
+    const double Speed =
+        FMath::Clamp(Leader->GetVelocity().Size(), MinSpeed, MaxSpeed);
+
+    State.Velocity = State.Forward * Speed;
+
+    // 使用与现有鱼群相同的模型朝向修正和缩放。
+    const FQuat Rotation =
+        FishBoids3D::FacingRotation(State.Forward, FQuat::Identity);
+    const FQuat MeshCorrection =
+        FRotator(-90.f, 0.f, 0.f).Quaternion();
+
+    const FTransform Transform(
+        Rotation * MeshCorrection,
+        State.Position,
+        FVector(0.25, 0.25, 0.62));
+
+    const int32 InstanceIndex =
+        FishInstances->AddInstance(Transform, true);
+
+    if (InstanceIndex == INDEX_NONE)
+    {
+        return false;
+    }
+
+    // 同步追加算法与避障记录，保留已有成员的状态。
+    States.Add(State);
+    Probes.Add(FBoids3DProbe());
+    NextProbeTime.Add(SimulatedSeconds);
+    AvoidanceSince.Add(SimulatedSeconds - 1.0);
+    CollisionFlags.Add(0);
+    VisualRotations.Add(Rotation);
+
+    NewFishId = NextFishId;
+    ++NextFishId;
+    return true;
+}
+
+// 读取真实成员数量；FishCount 继续只表示初始生成数量。
+int32 ABoids3DSchoolActor::GetFollowerCount() const
+{
+    return States.Num();
 }

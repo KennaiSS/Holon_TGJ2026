@@ -77,6 +77,16 @@ public:
     // 在首领后方生成有高度差的鱼群，也用于 R 键重置。
     UFUNCTION(BlueprintCallable, CallInEditor, Category="Boids3D")
     void ResetSchool();
+    // 在指定位置加入一条跟随鱼，不重置已有成员。
+    UFUNCTION(BlueprintCallable, Category = "Fish|Recruitment")
+    bool AddFishToSchool(
+        FVector WorldPosition,
+        FVector WorldDirection,
+        int32& NewFishId);
+
+    // 返回当前实际跟随鱼数量，不包含首领。
+    UFUNCTION(BlueprintPure, Category = "Fish|Recruitment")
+    int32 GetFollowerCount() const;
     // [DEBUG] 返回只读状态，供测试核对真实三维位置，而非仅观察画面。
     const TArray<FBoid3DState>& GetStates() const { return States; }
     // [DEBUG] 返回当前鱼群的高度跨度。
@@ -92,8 +102,10 @@ public:
     TObjectPtr<UInstancedStaticMeshComponent> FishInstances;
     UPROPERTY(EditInstanceOnly, BlueprintReadWrite, Category="Boids3D")
     TObjectPtr<ABoids3DLeaderPawn> Leader;
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Boids3D", meta=(ClampMin="1", ClampMax="512"))
-    int32 FishCount = 48;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Boids3D",
+    meta=(ClampMin="0", ClampMax="512"))
+    int32 FishCount = 0; //默认初始鱼群为0
+
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Boids3D")
     int32 RandomSeed = 1337;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Boids3D")
@@ -117,6 +129,7 @@ private:
     // [DEBUG] 运行时截图与回归检查，只在专用命令行开关下执行。
     void UpdateSmokeTest();
     TArray<FBoid3DState> States;
+    int32 NextFishId = 0;//新成员新编号
     TArray<FVector> Directions;
     TArray<FBoids3DProbe> Probes;
     TArray<double> NextProbeTime;

@@ -15,27 +15,18 @@ class USpringArmComponent;
 class UCameraComponent;
 class UMaterialInterface;
 
-// TEST2 首领：复用 TEST1 的鼠标投影和平面转向方式，跟随鱼仍由独立的三维管理器模拟。
 UCLASS()
 class HOLON_API ABoids3DLeaderPawn : public APawn
 {
     GENERATED_BODY()
 public:
-    // 创建碰撞球、圆锥和唯一的正交跟随相机。
     ABoids3DLeaderPawn();
-    // 以关卡出生点的 Z 作为固定游泳高度，初始化鼠标控制与正交镜头。
     virtual void BeginPlay() override;
-    // 平缓转向鼠标指定的水平方向，持续游动，碰撞后也不能改变高度。
     virtual void Tick(float DeltaSeconds) override;
-    // 返回实际水平速度，供三维鱼群追随；首领的 Z 速度始终为零。
     virtual FVector GetVelocity() const override { return ActualVelocity; }
-    // 与 TEST1 相同：只接收方向意图、忽略 Z，不会立即转身或移动。
-    void SetDesiredDirection(const FVector& Direction);
-    // 重置到最初出生的水平面，保持正交镜头。
+    void SetSteeringInput(const FVector& Direction, double ClimbInput);
+    double GetPitchInput() const { return PitchInput; }
     void ResetLeader();
-    // 返回鼠标应投影到的固定游泳高度，不限制跟随鱼的高度。
-    double GetSwimHeight() const { return InitialLocation.Z; }
-    // [DEBUG] 返回实际游过的水平距离，防止只转向不前进也通过测试。
     double GetTravelledDistance() const { return TravelledDistance; }
     // [DEBUG] 返回累计转角，验证鼠标确实改变了航向。
     double GetAccumulatedTurn() const { return AccumulatedTurn; }
@@ -52,12 +43,17 @@ public:
     float CruiseSpeed = 210.f;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Swimming", meta=(ClampMin="1"))
     float TurnRate = 135.f;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Swimming", meta=(ClampMin="0", ClampMax="85", Units="deg"))
+    float MaxPitch = 60.f;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Swimming", meta=(ClampMin="0", Units="deg/s"))
+    float PitchTurnRate = 90.f;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Water")
     FBoids3DEnvironmentSettings Environment;
 private:
     FVector InitialLocation = FVector::ZeroVector;
     FVector ActualVelocity = FVector::ZeroVector;
     FVector DesiredDirection = FVector::ForwardVector;
+    double PitchInput = 0.;
     bool bInitialized = false;
     // [DEBUG] 路程和转角只用于验证，不决定正常移动行为。
     double TravelledDistance = 0.;
@@ -139,7 +135,13 @@ private:
     bool bFinishedSmoke = false;
     double LeaderMinZ = BIG_NUMBER;
     double LeaderMaxZ = -BIG_NUMBER;
-    FVector SmokeLeaderStart = FVector::ZeroVector;
+    FRotator SmokePreviousRotation = FRotator::ZeroRotator;
+    FRotator SmokeCameraRotation = FRotator::ZeroRotator;
+    bool bHaveSmokeCameraRotation = false;
+    bool bSmokeLeaderValid = true;
+    bool bSmokeClimbed = false;
+    bool bSmokeDived = false;
+    bool bSmokeLevelled = false;
 };
 
 UCLASS()
@@ -149,16 +151,21 @@ class HOLON_API ABoids3DPlayerController : public APlayerController
 public:
     // 与 TEST1 相同，显示鼠标并允许游戏与 UI 共用输入。
     virtual void BeginPlay() override;
-    // 将鼠标投影到首领的固定水平面；专用测试也走相同的投影入口。
     virtual void PlayerTick(float DeltaSeconds) override;
     // 仅绑定 R、C、V 和四种规则的调试开关，不绑定 WASD、Ctrl 或 Space。
     virtual void SetupInputComponent() override;
-    // 屏幕坐标经世界射线投影到首领平面，死区外才更新目标方向。
     bool SteerFromScreenPosition(const FVector2D& ScreenPosition, ABoids3DLeaderPawn* Leader);
-    // [DEBUG] 返回成功投影次数，供真实关卡的鼠标回归测试使用。
-    int32 GetSuccessfulProjectionCount() const { return SuccessfulProjectionCount; }
+    static double ComputePitchInput(const FVector2D& ScreenPosition, const FVector2D& LeaderScreenPosition,
+        const FVector2D& ViewportSize, double DeadZonePixels, double RangeFraction, double Sensitivity);
+    int32 GetSuccessfulSteeringCount() const { return SuccessfulSteeringCount; }
     UPROPERTY(EditAnywhere, Category="Cursor", meta=(ClampMin="0"))
-    float CursorDeadZone = 45.f;
+    float CursorDeadZone = 24.f;
+    UPROPERTY(EditAnywhere, Category="Cursor", meta=(ClampMin="0", Units="cm"))
+    float HeadingDeadZone = 45.f;
+    UPROPERTY(EditAnywhere, Category="Cursor", meta=(ClampMin="0.01", ClampMax="1"))
+    float SteeringRangeFraction = 0.35f;
+    UPROPERTY(EditAnywhere, Category="Cursor", meta=(ClampMin="0.01"))
+    float SteeringSensitivity = 1.f;
 private:
     // 寻找当前三维鱼群，用于重置和调试开关。
     ABoids3DSchoolActor* FindSchool() const;
@@ -177,8 +184,7 @@ private:
     // [DEBUG] 4 键切换首领吸引。
     void ToggleLeader();
     double SmokeTime = 0.;
-    FVector CursorTarget = FVector::ZeroVector;
-    int32 SuccessfulProjectionCount = 0;
+    int32 SuccessfulSteeringCount = 0;
 };
 
 UCLASS()
@@ -186,7 +192,6 @@ class HOLON_API ABoids3DHUD : public AHUD
 {
     GENERATED_BODY()
 public:
-    // [DEBUG] 显示鼠标平面操控、正交相机、三维鱼群高度跨度及查询统计。
     virtual void DrawHUD() override;
 };
 

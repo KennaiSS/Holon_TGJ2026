@@ -1,6 +1,5 @@
 #include "Boids3DLabActors.h"
 #include "Boids2DMath.h"
-#include "Boids2DCollision.h"
 #include "Camera/CameraComponent.h"
 #include "CollisionQueryParams.h"
 #include "CollisionShape.h"
@@ -38,7 +37,6 @@ namespace
     
 }
 
-// 创建首领与唯一的正交镜头；保留原组件名称，避免破坏关卡里的材质与镜头设置。
 ABoids3DLeaderPawn::ABoids3DLeaderPawn()
 {
     PrimaryActorTick.bCanEverTick = true;
@@ -61,15 +59,26 @@ ABoids3DLeaderPawn::ABoids3DLeaderPawn()
 
 }
 
-// 将关卡出生点的 Z 锁为首领游泳平面；跟随鱼不受这个平面约束。 缓存蓝图提供相机组件
 void ABoids3DLeaderPawn::BeginPlay()
 {
     Super::BeginPlay();
     InitialLocation = GetActorLocation();
     bInitialized = true;
-    ResetLeader();
     OrthoBoom = FindComponentByClass<USpringArmComponent>();
     OrthoCamera = FindComponentByClass<UCameraComponent>();
+
+    if (IsValid(OrthoBoom))
+    {
+        const FRotator ViewRotation = OrthoBoom->GetComponentRotation();
+        OrthoBoom->SetUsingAbsoluteRotation(true);
+        OrthoBoom->SetWorldRotation(ViewRotation);
+        OrthoBoom->bUsePawnControlRotation = false;
+        OrthoBoom->bInheritPitch = false;
+        OrthoBoom->bInheritYaw = false;
+        OrthoBoom->bInheritRoll = false;
+    }
+    if (IsValid(OrthoCamera)) { OrthoCamera->bUsePawnControlRotation = false; }
+    ResetLeader();
 
     if (!IsValid(OrthoBoom) || !IsValid(OrthoCamera))
     {
@@ -78,61 +87,53 @@ void ABoids3DLeaderPawn::BeginPlay()
     }
 }
 
-// 复用 TEST1 的控制含义：忽略目标高度，只记录希望游向的水平方向。
-void ABoids3DLeaderPawn::SetDesiredDirection(const FVector& Direction)
+void ABoids3DLeaderPawn::SetSteeringInput(const FVector& Direction, double ClimbInput)
 {
     const FVector PlanarDirection(Direction.X, Direction.Y, 0.);
     if (!PlanarDirection.ContainsNaN() && !PlanarDirection.IsNearlyZero())
     {
         DesiredDirection = PlanarDirection.GetSafeNormal();
     }
+    PitchInput = FMath::IsFinite(ClimbInput) ? FMath::Clamp(ClimbInput, -1., 1.) : 0.;
 }
 
-// 恢复原出生位置及水平朝向，不把首领降低到 TEST1 的默认高度。
 void ABoids3DLeaderPawn::ResetLeader()
 {
     if (!bInitialized) { InitialLocation = GetActorLocation(); bInitialized = true; }
     SetActorLocation(InitialLocation);
     SetActorRotation(FRotator::ZeroRotator);
     DesiredDirection = FVector::ForwardVector;
+    PitchInput = 0.;
     ActualVelocity = FVector(CruiseSpeed, 0., 0.);
     TravelledDistance = AccumulatedTurn = 0.;
 }
 
-// 平滑水平转向并自动前游；球形扫描仍保留，但墙面滑动绝不会让首领上浮或下潜。
 void ABoids3DLeaderPawn::Tick(float DeltaSeconds)
 {
     Super::Tick(DeltaSeconds);
-    if (DeltaSeconds <= 0.f) { return; }
+    if (DeltaSeconds <= 0.f || !FMath::IsFinite(DeltaSeconds)) { return; }
     const float Step = FMath::Min(DeltaSeconds, 0.133333f);
-    // [平面操控] 与 TEST1 一样，限制每帧转角，而不是朝向鼠标瞬间转身。
-    const float CurrentYaw = GetActorRotation().Yaw;
-    const float DeltaYaw = FMath::FindDeltaAngleDegrees(CurrentYaw, DesiredDirection.Rotation().Yaw);
-    const float YawStep = FMath::Clamp(DeltaYaw, -TurnRate * Step, TurnRate * Step);
-    SetActorRotation(FRotator(0.f, CurrentYaw + YawStep, 0.f));
-    AccumulatedTurn += FMath::Abs(YawStep); // [DEBUG] 仅记录真实转角。
+    const FRotator Current = GetActorRotation();
+    const double YawLimit = FMath::Max(0.f, TurnRate) * Step;
+    const double PitchLimit = FMath::Max(0.f, PitchTurnRate) * Step;
+    const double PitchMaximum = FMath::Clamp(MaxPitch, 0.f, 85.f);
+    const double DeltaYaw = FMath::FindDeltaAngleDegrees(Current.Yaw, DesiredDirection.Rotation().Yaw);
+    const double YawStep = FMath::Clamp(DeltaYaw, -YawLimit, YawLimit);
+    const double TargetPitch = PitchInput * PitchMaximum;
+    const double PitchStep = FMath::Clamp(TargetPitch - Current.Pitch, -PitchLimit, PitchLimit);
+    SetActorRotation(FRotator(FMath::Clamp(Current.Pitch + PitchStep, -PitchMaximum, PitchMaximum),
+        Current.Yaw + YawStep, 0.));
+    AccumulatedTurn += FMath::Abs(YawStep) + FMath::Abs(PitchStep);
     const FVector Before = GetActorLocation();
     const FVector Velocity = GetActorForwardVector() * FMath::Max(0.f, CruiseSpeed);
-    FVector End = Before + Velocity * Step;
-    End.Z = GetSwimHeight();
-    // 保留原水域的水平边界；不能为了满足水域 Z 范围而偷偷改变首领高度。
+    const FVector End = Before + Velocity * Step;
     FBoids3DEnvironmentSettings LeaderBounds = Environment;
     LeaderBounds.Radius = Body->GetScaledSphereRadius();
-    const FBox Bounds = FishBoids3DEnvironment::CenterBounds(LeaderBounds);
-    End.X = FMath::Clamp(End.X, Bounds.Min.X, Bounds.Max.X);
-    End.Y = FMath::Clamp(End.Y, Bounds.Min.Y, Bounds.Max.Y);
-    FBoids2DCollisionSettings Collision;
-    Collision.Radius = LeaderBounds.Radius;
-    Collision.SkinWidth = Environment.SkinWidth;
-    Collision.MaxSlideIterations = Environment.MaxSlides;
     FCollisionQueryParams Params(SCENE_QUERY_STAT(FishBoids3DLeader), false, this);
-    // [碰撞约束] 直接复用已在 TEST1 验证的水平球扫，不能把三维结果清零 Z 后硬塞回墙里。
-    const auto Move = FishBoids2DCollision::ResolveMove(*GetWorld(), Before, End,
-        FVector2D(Velocity.X, Velocity.Y), Collision, Params);
+    const auto Move = FishBoids3DEnvironment::Move(*GetWorld(), Before, End, Velocity, LeaderBounds, Params);
     SetActorLocation(Move.Position, false);
     ActualVelocity = (GetActorLocation() - Before) / DeltaSeconds;
-    ActualVelocity.Z = 0.;
-    TravelledDistance += FVector::Dist2D(Before, GetActorLocation()); // [DEBUG] 实际路程，不计原地朝向变化。
+    TravelledDistance += FVector::Distance(Before, GetActorLocation());
 }
 
 // 实例只负责显示和投影；每条鱼的阻挡由三维查询球统一处理。
@@ -168,7 +169,7 @@ void ABoids3DSchoolActor::BeginPlay()
     bSmoke = Is3DSmoke();
     bScreenshot = FParse::Param(FCommandLine::Get(), TEXT("FishBoids3DScreenshot"));
     ResetSchool();
-    if (Leader) { SmokeLeaderStart = Leader->GetActorLocation(); }
+    if (Leader) { SmokePreviousRotation = Leader->GetActorRotation(); }
 }
 
 // 用固定随机种子在首领后方分层错开生成；高度参与算法而不是材质动画。
@@ -177,6 +178,13 @@ void ABoids3DSchoolActor::ResetSchool()
     Accumulator = SimulatedSeconds = 0.;
     ProbeQueries = 0;
     BlockedCount = 0;
+    LeaderMinZ = BIG_NUMBER;
+    LeaderMaxZ = -BIG_NUMBER;
+    bSmokeLeaderValid = true;
+    bSmokeClimbed = bSmokeDived = bSmokeLevelled = false;
+    bHaveSmokeCameraRotation = false;
+    bOrthoShot = bSteeringShot = bFinishedSmoke = false;
+    if (Leader) { SmokePreviousRotation = Leader->GetActorRotation(); }
     States.Reset();
     FishInstances->ClearInstances();
     Directions = FishBoids3D::FibonacciDirections(Environment.DirectionCount);
@@ -338,11 +346,38 @@ void ABoids3DSchoolActor::Tick(float DeltaSeconds)
     if (bSmoke) { UpdateSmokeTest(); }
 }
 
-// [DEBUG] 验证首领始终在水平面、鼠标真实投影、唯一正交镜头，以及跟随鱼仍有三维体积和碰撞。
 void ABoids3DSchoolActor::UpdateSmokeTest() 
 {
     LeaderMinZ = FMath::Min(LeaderMinZ, Leader->GetActorLocation().Z);
     LeaderMaxZ = FMath::Max(LeaderMaxZ, Leader->GetActorLocation().Z);
+    const FRotator Rotation = Leader->GetActorRotation();
+    const double Step = FMath::Min(GetWorld()->GetDeltaSeconds(), 0.133333f);
+    FBoids3DEnvironmentSettings LeaderEnvironment = Leader->Environment;
+    LeaderEnvironment.Radius = Leader->Body->GetScaledSphereRadius();
+    FCollisionQueryParams LeaderParams(SCENE_QUERY_STAT(FishBoids3DLeaderSmoke), false, Leader);
+    bSmokeLeaderValid &= !Leader->GetActorLocation().ContainsNaN() && !Leader->GetVelocity().ContainsNaN()
+        && FishBoids3DEnvironment::CenterBounds(LeaderEnvironment).IsInsideOrOn(Leader->GetActorLocation())
+        && Leader->GetVelocity().Size() <= Leader->CruiseSpeed + 0.5
+        && FMath::Abs(Rotation.Pitch) <= Leader->MaxPitch + 0.01
+        && FMath::Abs(Rotation.Roll) < 0.01
+        && FMath::Abs(FMath::FindDeltaAngleDegrees(SmokePreviousRotation.Yaw, Rotation.Yaw)) <= Leader->TurnRate * Step + 0.01
+        && FMath::Abs(Rotation.Pitch - SmokePreviousRotation.Pitch) <= Leader->PitchTurnRate * Step + 0.01
+        && !GetWorld()->OverlapBlockingTestByChannel(Leader->GetActorLocation(), FQuat::Identity, ECC_Pawn,
+            FCollisionShape::MakeSphere(LeaderEnvironment.Radius), LeaderParams);
+    SmokePreviousRotation = Rotation;
+    bSmokeClimbed |= Leader->GetVelocity().Z > 20.;
+    bSmokeDived |= Leader->GetVelocity().Z < -20.;
+    bSmokeLevelled |= SimulatedSeconds > 5.5 && SimulatedSeconds < 6.7
+        && FMath::Abs(Leader->GetPitchInput()) < 0.001 && FMath::Abs(Rotation.Pitch) < 0.1;
+    if (IsValid(Leader->OrthoCamera))
+    {
+        if (!bHaveSmokeCameraRotation)
+        {
+            SmokeCameraRotation = Leader->OrthoCamera->GetComponentRotation();
+            bHaveSmokeCameraRotation = true;
+        }
+        bSmokeLeaderValid &= Leader->OrthoCamera->GetComponentRotation().Equals(SmokeCameraRotation, 0.01);
+    }
     if (bScreenshot)
     {
         const FString Directory = FPaths::ProjectSavedDir() / TEXT("Screenshots");
@@ -352,7 +387,7 @@ void ABoids3DSchoolActor::UpdateSmokeTest()
             FScreenshotRequest::RequestScreenshot(Directory / TEXT("Boids3D_Ortho.png"), false, false);
             bOrthoShot = true;
         }
-        if (!bSteeringShot && SimulatedSeconds > 6.)
+        if (!bSteeringShot && SimulatedSeconds > 3.5)
         {
             FScreenshotRequest::RequestScreenshot(Directory / TEXT("Boids3D_MouseSteering.png"), false, false);
             bSteeringShot = true;
@@ -365,15 +400,14 @@ void ABoids3DSchoolActor::UpdateSmokeTest()
     const auto* Player = Cast<ABoids3DPlayerController>(Leader->GetController());
     TArray<UCameraComponent*> Cameras;
     Leader->GetComponents(Cameras);
-    const double PlaneError = FMath::Max(FMath::Abs(LeaderMinZ - SmokeLeaderStart.Z),
-        FMath::Abs(LeaderMaxZ - SmokeLeaderStart.Z));
     bool bValid = States.Num() == FishCount && Leaders == 1 && Player && Player->GetPawn() == Leader
-        && PlaneError < 0.01 && FMath::Abs(Leader->GetVelocity().Z) < 0.01
-        && FMath::Abs(Leader->GetActorRotation().Pitch) < 0.01 && GetDepthSpan() > 70. && ProbeQueries > 0
+        && bSmokeLeaderValid && bSmokeClimbed && bSmokeDived && bSmokeLevelled && LeaderMaxZ - LeaderMinZ > 80.
+        && GetDepthSpan() > 70. && ProbeQueries > 0 && GetMeanLeaderDistance() < 1200.
         && Leader->GetTravelledDistance() > 500. && Leader->GetAccumulatedTurn() > 20.
         && Cameras.Num() == 1
         && IsValid(Leader->OrthoCamera)
-        && Leader->OrthoCamera->IsActive();
+        && Leader->OrthoCamera->IsActive()
+        && Leader->OrthoCamera->ProjectionMode == ECameraProjectionMode::Orthographic;
     FCollisionQueryParams Params;
     Params.AddIgnoredActor(this);
     Params.AddIgnoredActor(Leader);
@@ -388,16 +422,16 @@ void ABoids3DSchoolActor::UpdateSmokeTest()
     }
     if (bScreenshot)
     {
-        bValid &= bOrthoShot && bSteeringShot && Player && Player->GetSuccessfulProjectionCount() > 300
+        bValid &= bOrthoShot && bSteeringShot && Player && Player->GetSuccessfulSteeringCount() > 300
             && IFileManager::Get().FileExists(*(FPaths::ProjectSavedDir() / TEXT("Screenshots/Boids3D_Ortho.png")))
             && IFileManager::Get().FileExists(*(FPaths::ProjectSavedDir() / TEXT("Screenshots/Boids3D_MouseSteering.png")));
     }
-    UE_LOG(LogFishBoids3D, Display, TEXT("FISH_BOIDS_3D_%s count=%d leaders=%d depth=%.2f leader_z_span=%.5f plane_error=%.5f cameras=%d orthographic=%d mouse_projections=%d travel=%.2f turn=%.2f probes=%lld mean_distance=%.2f"),
+    UE_LOG(LogFishBoids3D, Display, TEXT("FISH_BOIDS_3D_%s count=%d leaders=%d depth=%.2f leader_z_span=%.2f leader_valid=%d climb=%d dive=%d level=%d cameras=%d orthographic=%d mouse_inputs=%d travel=%.2f turn=%.2f probes=%lld mean_distance=%.2f"),
         bValid ? TEXT("PASS") : TEXT("FAIL"), States.Num(), Leaders, GetDepthSpan(), LeaderMaxZ - LeaderMinZ,
-        PlaneError, Cameras.Num(),
+        bSmokeLeaderValid, bSmokeClimbed, bSmokeDived, bSmokeLevelled, Cameras.Num(),
         IsValid(Leader->OrthoCamera)
         && Leader->OrthoCamera->ProjectionMode == ECameraProjectionMode::Orthographic,
-        Player ? Player->GetSuccessfulProjectionCount() : 0, Leader->GetTravelledDistance(), Leader->GetAccumulatedTurn(),
+        Player ? Player->GetSuccessfulSteeringCount() : 0, Leader->GetTravelledDistance(), Leader->GetAccumulatedTurn(),
         ProbeQueries, GetMeanLeaderDistance());
     if (bValid) { FPlatformMisc::RequestExit(false); }
     else { FPlatformMisc::RequestExitWithStatus(false, 1); }
@@ -414,7 +448,6 @@ void ABoids3DPlayerController::BeginPlay()
     SetInputMode(Mode);
 }
 
-// 每帧读取鼠标并投影到首领平面；测试只替换屏幕输入，不直接修改首领位置。
 void ABoids3DPlayerController::PlayerTick(float DeltaSeconds)
 {
     Super::PlayerTick(DeltaSeconds);
@@ -422,45 +455,69 @@ void ABoids3DPlayerController::PlayerTick(float DeltaSeconds)
     if (!Leader) { return; }
     FVector2D ScreenPosition;
     bool bHasScreenPosition = GetMousePosition(ScreenPosition.X, ScreenPosition.Y);
-    // [DEBUG] 真实渲染测试走鼠标反投影；NullRHI 没有有效视口时才用水平目标方向。
     if (Is3DSmoke())
     {
         SmokeTime += DeltaSeconds;
         int32 Width = 0, Height = 0;
         GetViewportSize(Width, Height);
-        const FVector2D Targets[] = {{0.82, 0.50}, {0.72, 0.70}, {0.72, 0.32}, {0.82, 0.50}};
+        const FVector2D Targets[] = {{0.35, 0.70}, {-0.35, -0.70}, {0., 0.}, {0.25, 0.45}};
         const int32 Phase = FMath::Min(FMath::FloorToInt(SmokeTime / 2.25), 3);
-        ScreenPosition = Targets[Phase] * FVector2D(Width, Height);
-        bHasScreenPosition = Width > 0 && Height > 0;
+        FVector2D Anchor;
+        bHasScreenPosition = Width > 0 && Height > 0
+            && ProjectWorldLocationToScreen(Leader->GetActorLocation(), Anchor);
+        if (bHasScreenPosition)
+        {
+            const double Radius = FMath::Min(Width, Height) * SteeringRangeFraction;
+            ScreenPosition = Anchor + FVector2D(Targets[Phase].X, -Targets[Phase].Y) * Radius;
+        }
         if (!bHasScreenPosition)
         {
-            Leader->SetDesiredDirection(FVector(FMath::Cos(SmokeTime * 0.2), FMath::Sin(SmokeTime * 0.2), 0.));
+            Leader->SetSteeringInput(FVector(1., Targets[Phase].X, 0.), Targets[Phase].Y);
+            return;
         }
     }
-    // [DEBUG 结束] 普通游玩与渲染回归测试共用同一投影函数。
-    if (bHasScreenPosition && SteerFromScreenPosition(ScreenPosition, Leader))
+    if (!bHasScreenPosition || !SteerFromScreenPosition(ScreenPosition, Leader))
     {
-        // [DEBUG] 金色线框球仅显示鼠标落点，不参与碰撞或鱼群算法。
-        DrawDebugSphere(GetWorld(), CursorTarget, 18.f, 12, FColor(255, 206, 91), false, 0.f, 0, 1.5f);
+        Leader->SetSteeringInput(FVector::ZeroVector, 0.);
     }
 }
 
-// 复用 TEST1 的射线到水平面投影函数；射线不会被岩石表面截断，也不会改变鱼的高度。
+double ABoids3DPlayerController::ComputePitchInput(const FVector2D& ScreenPosition,
+    const FVector2D& LeaderScreenPosition, const FVector2D& ViewportSize,
+    double DeadZonePixels, double RangeFraction, double Sensitivity)
+{
+    if (ScreenPosition.ContainsNaN() || LeaderScreenPosition.ContainsNaN() || ViewportSize.ContainsNaN()
+        || ViewportSize.X <= 0. || ViewportSize.Y <= 0. || !FMath::IsFinite(DeadZonePixels)
+        || !FMath::IsFinite(RangeFraction) || !FMath::IsFinite(Sensitivity))
+    {
+        return 0.;
+    }
+    const double Radius = FMath::Max(1., FMath::Min(ViewportSize.X, ViewportSize.Y) * FMath::Clamp(RangeFraction, 0.01, 1.));
+    const double DeadZone = FMath::Clamp(DeadZonePixels, 0., Radius - 1.);
+    const double Offset = LeaderScreenPosition.Y - ScreenPosition.Y;
+    return FMath::Sign(Offset) * FMath::Clamp((FMath::Abs(Offset) - DeadZone)
+        / (Radius - DeadZone) * FMath::Max(0., Sensitivity), 0., 1.);
+}
+
 bool ABoids3DPlayerController::SteerFromScreenPosition(const FVector2D& ScreenPosition, ABoids3DLeaderPawn* Leader)
 {
     if (!IsValid(Leader)) { return false; }
-    FVector Origin, Direction;
-    if (!DeprojectScreenPositionToWorld(ScreenPosition.X, ScreenPosition.Y, Origin, Direction)
-        || !FishBoids2D::ProjectRayToPlane(Origin, Direction, Leader->GetSwimHeight(), CursorTarget))
+    int32 Width = 0, Height = 0;
+    GetViewportSize(Width, Height);
+    FVector2D Anchor;
+    FVector Origin, Ray, CursorTarget;
+    if (ScreenPosition.ContainsNaN() || Width <= 0 || Height <= 0
+        || !ProjectWorldLocationToScreen(Leader->GetActorLocation(), Anchor)
+        || !DeprojectScreenPositionToWorld(ScreenPosition.X, ScreenPosition.Y, Origin, Ray)
+        || !FishBoids2D::ProjectRayToPlane(Origin, Ray, Leader->GetActorLocation().Z, CursorTarget))
     {
         return false;
     }
-    ++SuccessfulProjectionCount; // [DEBUG] 仅用于验证屏幕输入确实经过反投影。
-    const FVector ToCursor = CursorTarget - Leader->GetActorLocation();
-    if (ToCursor.SizeSquared2D() > FMath::Square(CursorDeadZone))
-    {
-        Leader->SetDesiredDirection(ToCursor);
-    }
+    FVector Heading = CursorTarget - Leader->GetActorLocation();
+    if (Heading.SizeSquared2D() <= FMath::Square(HeadingDeadZone)) { Heading = FVector::ZeroVector; }
+    Leader->SetSteeringInput(Heading, ComputePitchInput(ScreenPosition, Anchor, FVector2D(Width, Height),
+        CursorDeadZone, SteeringRangeFraction, SteeringSensitivity));
+    ++SuccessfulSteeringCount;
     return true;
 }
 
@@ -487,6 +544,8 @@ ABoids3DSchoolActor* ABoids3DPlayerController::FindSchool() const
 // [DEBUG] 重置首领后再生成跟随鱼，使两者回到同一个起点。
 void ABoids3DPlayerController::ResetExperiment()
 {
+    SmokeTime = 0.;
+    SuccessfulSteeringCount = 0;
     if (auto* Leader = Cast<ABoids3DLeaderPawn>(GetPawn())) { Leader->ResetLeader(); }
     if (auto* School = FindSchool()) { School->ResetSchool(); }
 }
@@ -527,7 +586,6 @@ void ABoids3DPlayerController::ToggleLeader()
     if (auto* School = FindSchool()) { School->Settings.bLeaderAttraction = !School->Settings.bLeaderAttraction; }
 }
 
-// [DEBUG] 面板强调首领仅水平游动，而跟随鱼仍具有真实三维高度跨度。
 void ABoids3DHUD::DrawHUD()
 {
     Super::DrawHUD();
@@ -536,12 +594,15 @@ void ABoids3DHUD::DrawHUD()
     for (TActorIterator<ABoids3DSchoolActor> It(GetWorld()); It; ++It) { School = *It; break; }
     if (!School || !School->Leader) { return; }
     const FLinearColor Color(0.85f, 0.94f, 1.f);
-    DrawRect(FLinearColor(0.005f, 0.015f, 0.03f, 0.88f), 16, 16, 365, 182);
+    DrawRect(FLinearColor(0.005f, 0.015f, 0.03f, 0.88f), 16, 16, 440, 226);
     DrawText(TEXT("HOLON / TEST 2 - C++ BOIDS 3D"), FLinearColor(1.f, 0.72f, 0.25f), 28, 26, GEngine->GetSmallFont(), 1.1f);
     const FString Lines[] = {
         TEXT("Camera: ORTHOGRAPHIC | lag follow"),
-        TEXT("Mouse: steer leader on fixed XY plane"),
+        TEXT("Aim toward mouse | above/below fish: climb/dive"),
+        TEXT("Mouse near fish: level out and cruise"),
         TEXT("Auto cruise | R: reset | C: collision | V: rays"),
+        FString::Printf(TEXT("Leader height: %.0f cm | pitch: %.0f deg"),
+            School->Leader->GetActorLocation().Z, School->Leader->GetActorRotation().Pitch),
         FString::Printf(TEXT("Fish: %d | depth span: %.0f cm | touching: %d"), School->GetStates().Num(), School->GetDepthSpan(), School->GetBlockedCount()),
         FString::Printf(TEXT("1-4: rules | Fibonacci rays: %d"), School->Environment.DirectionCount),
         FString::Printf(TEXT("Probe queries: %lld | mean distance: %.0f"), School->GetProbeQueries(), School->GetMeanLeaderDistance())
@@ -549,6 +610,12 @@ void ABoids3DHUD::DrawHUD()
     for (int32 Index = 0; Index < UE_ARRAY_COUNT(Lines); ++Index)
     {
         DrawText(Lines[Index], Color, 28, 54 + Index * 22, GEngine->GetSmallFont(), 0.95f);
+    }
+    FVector2D Anchor;
+    if (PlayerOwner && PlayerOwner->ProjectWorldLocationToScreen(School->Leader->GetActorLocation(), Anchor))
+    {
+        DrawLine(Anchor.X - 8.f, Anchor.Y, Anchor.X + 8.f, Anchor.Y, FLinearColor(1.f, 0.8f, 0.3f), 1.f);
+        DrawLine(Anchor.X, Anchor.Y - 8.f, Anchor.X, Anchor.Y + 8.f, FLinearColor(1.f, 0.8f, 0.3f), 1.f);
     }
 }
 

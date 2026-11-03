@@ -1,3 +1,4 @@
+
 #pragma once
 #include "CoreMinimal.h"
 #include "Boids3DMath.h"
@@ -15,6 +16,22 @@ class USpringArmComponent;
 class UCameraComponent;
 class UMaterialInterface;
 
+// 三种正式队形，默认使用沿轨迹跟随的一字队形。
+UENUM(BlueprintType)
+enum class EFishFormation : uint8
+{
+    Line        UMETA(DisplayName = "Line (Default)"),
+    Streamlined UMETA(DisplayName = "Streamlined"),
+    Defense     UMETA(DisplayName = "Defense")
+};
+
+// 一个路线点：记录位置，以及走到这里时的累计路程。
+struct FLeaderTrailPoint
+{
+    FVector Position = FVector::ZeroVector;
+    double Distance = 0.;
+};
+
 UCLASS()
 class HOLON_API ABoids3DLeaderPawn : public APawn
 {
@@ -26,32 +43,43 @@ public:
     virtual FVector GetVelocity() const override { return ActualVelocity; }
     void SetSteeringInput(const FVector& Direction, double ClimbInput);
     double GetPitchInput() const { return PitchInput; }
+    // 设置队形的运行时倍率；不修改编辑器中的基础 CruiseSpeed。
+    void SetFormationMotion(float SpeedMultiplier, float AccelerationMultiplier);
+    // 返回当前实际巡航指令速度，包含平滑后的队形加速。
+    UFUNCTION(BlueprintPure, Category = "Fish|Formation")
+    float GetEffectiveCruiseSpeed() const { return EffectiveCruiseSpeed; }
     void ResetLeader();
     double GetTravelledDistance() const { return TravelledDistance; }
     // [DEBUG] 返回累计转角，验证鼠标确实改变了航向。
     double GetAccumulatedTurn() const { return AccumulatedTurn; }
 
-    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Fish")
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Fish")
     TObjectPtr<USphereComponent> Body;
-    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Fish")
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Fish")
     TObjectPtr<UStaticMeshComponent> VisualMesh;
-    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Camera")
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Camera")
     TObjectPtr<USpringArmComponent> OrthoBoom;
-    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Camera")
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Camera")
     TObjectPtr<UCameraComponent> OrthoCamera;
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Swimming", meta=(ClampMin="1"))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swimming", meta = (ClampMin = "1"))
     float CruiseSpeed = 210.f;
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Swimming", meta=(ClampMin="1"))
+    // 巡航速度每秒允许改变多少，队形可提高这个加速度。
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swimming", meta = (ClampMin = "1"))
+    float CruiseAcceleration = 300.f;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swimming", meta = (ClampMin = "1"))
     float TurnRate = 135.f;
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Swimming", meta=(ClampMin="0", ClampMax="85", Units="deg"))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swimming", meta = (ClampMin = "0", ClampMax = "85", Units = "deg"))
     float MaxPitch = 60.f;
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Swimming", meta=(ClampMin="0", Units="deg/s"))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swimming", meta = (ClampMin = "0", Units = "deg/s"))
     float PitchTurnRate = 90.f;
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Water")
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water")
     FBoids3DEnvironmentSettings Environment;
 private:
     FVector InitialLocation = FVector::ZeroVector;
     FVector ActualVelocity = FVector::ZeroVector;
+    float EffectiveCruiseSpeed = 0.f;
+    float RequestedFormationSpeedMultiplier = 1.f;
+    float RequestedFormationAccelerationMultiplier = 1.f;
     FVector DesiredDirection = FVector::ForwardVector;
     double PitchInput = 0.;
     bool bInitialized = false;
@@ -75,7 +103,7 @@ public:
     // 使用固定时间步模拟，再更新显示和可选调试信息。
     virtual void Tick(float DeltaSeconds) override;
     // 在首领后方生成有高度差的鱼群，也用于 R 键重置。
-    UFUNCTION(BlueprintCallable, CallInEditor, Category="Boids3D")
+    UFUNCTION(BlueprintCallable, CallInEditor, Category = "Boids3D")
     void ResetSchool();
     // 在指定位置加入一条跟随鱼，不重置已有成员。
     UFUNCTION(BlueprintCallable, Category = "Fish|Recruitment")
@@ -87,6 +115,123 @@ public:
     // 返回当前实际跟随鱼数量，不包含首领。
     UFUNCTION(BlueprintPure, Category = "Fish|Recruitment")
     int32 GetFollowerCount() const;
+
+    // 切换队形，不重生鱼、不清路线、不重置迷离计时。
+    UFUNCTION(BlueprintCallable, Category = "Fish|Formation")
+    void SetFormation(EFishFormation NewFormation);
+    // 只有正常跟随的成员提供流线体速度奖励。
+    UFUNCTION(BlueprintPure, Category = "Fish|Formation")
+    int32 GetActiveFollowerCount() const;
+    // 敌人结算捕食时需要主动读取这个倍率；排列本身不会自动减伤。
+    UFUNCTION(BlueprintPure, Category = "Fish|Formation")
+    float GetPredationLossMultiplier() const;
+    // 敌人施加冲击或击散时需要主动读取这个倍率。
+    UFUNCTION(BlueprintPure, Category = "Fish|Formation")
+    float GetScatterMultiplier() const;
+    // 返回含队形奖励及追赶余量的运动设置，保留原始 Settings。
+    UFUNCTION(BlueprintPure, Category = "Fish|Formation")
+    FBoids3DSettings GetRuntimeSettings() const;
+    // [DEBUG] 当前紧凑队形的理想局部槽位，不是实际鱼位置。
+    const TArray<FVector>& GetFormationLocalSlots() const { return CompactLocalSlots; }
+
+    // 当前使用的队形，由后续的切换函数统一修改。
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Fish|Formation")
+    EFishFormation CurrentFormation = EFishFormation::Line;//default 队形是一条线
+
+    // 相邻目标位置的间距，单位为厘米。
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Formation",
+        meta = (ClampMin = "1", Units = "cm"))
+    float FormationSpacing = 120.f;
+
+    // 首领到第一条跟随鱼的目标距离，避免进入首领的分离范围。
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Formation",
+        meta = (ClampMin = "1", Units = "cm"))
+    float FormationLeaderGap = 180.f;
+    // 紧凑队形参考朝向的最大转速，避免所有目标跟着首领瞬间甩转。
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Formation", meta = (ClampMin = "1"))
+    float FormationFrameTurnRate = 45.f;
+    // 局部槽位变形速度，单位 cm/s；实际鱼仍受原有运动与碰撞约束。
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Formation", meta = (ClampMin = "1"))
+    float FormationMorphSpeed = 180.f;
+    // 世界目标点速度不超过跟随鱼速度上限的这个比例。
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Formation", meta = (ClampMin = "0.5", ClampMax = "0.95"))
+    float FormationTargetSpeedRatio = 0.9f;
+    // 跟随鱼相对首领当前速度的最低追赶倍率。
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Formation", meta = (ClampMin = "1.15"))
+    float FollowerCatchupRatio = 1.3f;
+    // 转弯安全下限；避免旧地图里的低加速度令高速鱼大弧过冲。
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Formation", meta = (ClampMin = "1"))
+    float FormationMinAcceleration = 1800.f;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Formation", meta = (ClampMin = "1"))
+    float FormationMinTurnRate = 240.f;
+
+    // 流线体轴比 = 1 + ExtraAspect / (1 + 总成员数 / RoundnessFishScale)。
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Formation|Streamlined", meta = (ClampMin = "0"))
+    float StreamExtraAspect = 1.5f;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Formation|Streamlined", meta = (ClampMin = "1"))
+    float StreamRoundnessFishScale = 8.f;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Formation|Streamlined", meta = (ClampMin = "0"))
+    float StreamSpeedBonusPerFish = 0.02f;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Formation|Streamlined", meta = (ClampMin = "1"))
+    float StreamMaxSpeedMultiplier = 1.8f;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Formation|Streamlined", meta = (ClampMin = "0"))
+    float StreamAccelerationBonusPerFish = 0.04f;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Formation|Streamlined", meta = (ClampMin = "1"))
+    float StreamMaxAccelerationMultiplier = 2.5f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Formation|Defense", meta = (ClampMin = "0", ClampMax = "1"))
+    float DefensePredationLossMultiplier = 0.5f;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Formation|Defense", meta = (ClampMin = "0", ClampMax = "1"))
+    float DefenseScatterMultiplier = 0.35f;
+
+    // 超出这个距离，进入迷离状态，单位 cm。
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Following",
+        meta = (ClampMin = "10", Units = "cm"))
+    float StrayDistance = 1000.f;
+
+    // 连续超距多久才进入迷离，单位秒。
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Following",
+        meta = (ClampMin = "0"))
+    float StrayEnterDelay = 0.4f;
+
+    // 回到这个距离以内，恢复跟随；应小于 StrayDistance。
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Following",
+        meta = (ClampMin = "0", Units = "cm"))
+    float RejoinDistance = 850.f;
+
+    // 迷离后最终保留进入时多少比例的速度。
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Following",
+        meta = (ClampMin = "0", ClampMax = "1"))
+    float StraySpeedMultiplier = 0.15f;
+    // 每秒降低多少速度，单位 cm/s²。
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fish|Following",
+        meta = (ClampMin = "1"))
+    float StrayDeceleration = 600.f;
+    // [DEBUG] 显示正常/迷离状态。
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Debug")
+    bool bDrawFollowState = true;
+
+    // [DEBUG] 显示首领路线，验证完成后可以在详情面板关闭。
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Debug")
+    bool bDrawFormationTrail = true;
+
+    // 记录首领实际经过的位置，供一字队形使用。
+    void RecordLeaderTrail();
+    // 先统一判断全体成员的跟随状态，再进行运动计算。
+    void UpdateFollowStates(double Step);
+
+
+    // 沿历史路线向后寻找指定距离的位置和前进方向。
+// 历史路线不够长时返回 false。
+    bool SampleLeaderTrail(
+        double DistanceBehindLeader,
+        FVector& OutPosition,
+        FVector& OutDirection) const;
+
+    // 路线按旧到新的顺序保存。
+    TArray<FLeaderTrailPoint> LeaderTrail;
+    double LeaderTrailDistance = 0.;
+
     // [DEBUG] 返回只读状态，供测试核对真实三维位置，而非仅观察画面。
     const TArray<FBoid3DState>& GetStates() const { return States; }
     // [DEBUG] 返回当前鱼群的高度跨度。
@@ -98,28 +243,43 @@ public:
     // [DEBUG] 返回最近一步的碰撞鱼数。
     int32 GetBlockedCount() const { return BlockedCount; }
 
-    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Boids3D")
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Boids3D")
     TObjectPtr<UInstancedStaticMeshComponent> FishInstances;
-    UPROPERTY(EditInstanceOnly, BlueprintReadWrite, Category="Boids3D")
+    UPROPERTY(EditInstanceOnly, BlueprintReadWrite, Category = "Boids3D")
     TObjectPtr<ABoids3DLeaderPawn> Leader;
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Boids3D",
-    meta=(ClampMin="0", ClampMax="512"))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Boids3D",
+        meta = (ClampMin = "0", ClampMax = "512"))
     int32 FishCount = 0; //默认初始鱼群为0
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Boids3D")
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Boids3D")
     int32 RandomSeed = 1337;
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Boids3D")
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Boids3D")
     FBoids3DSettings Settings;
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Boids3D")
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Boids3D")
     FBoids3DEnvironmentSettings Environment;
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Boids3D")
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Boids3D")
     TObjectPtr<UMaterialInterface> FollowerMaterial;
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Debug")
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Debug")
     bool bDrawCollision = false;
     // [DEBUG] 只画前三条鱼的方向表，避免全部 48 条同时画线影响观察与性能。
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Debug")
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Debug")
     bool bDrawAvoidance = false;
 private:
+    // 更新运行时速度需求、缓转的参考朝向，以及连续移动的紧凑队形目标。
+    void UpdateFormationRuntime(float DeltaSeconds);
+    // 生成固定格点布局；只改变目标，不直接修改鱼的实际位置。
+    void RebuildCompactSlots();
+    // 保证目标间距不小于分离与碰撞所需间距。
+    float GetSafeFormationSpacing() const;
+    // 从基础速度计算有上限的流线体奖励，不累计相乘。
+    float GetDesiredSpeedMultiplier() const;
+    float GetDesiredAccelerationMultiplier() const;
+    TArray<FVector> CompactLocalSlots;
+    TArray<FVector> CurrentLocalSlots;
+    TArray<FVector> CompactWorldGoals;
+    TArray<FVector> CompactGoalVelocities;
+    FQuat FormationFrame = FQuat::Identity;
+    bool bCompactTargetsInitialized = false;
     // [核心 BOIDS 调用] 先为全体算力，再积分、扫描和回写，不边更新边计算邻居。
     void SimulateStep(double Step);
     // 将真正的 XYZ 状态和俯仰朝向批量写入网格。
@@ -171,15 +331,19 @@ public:
     static double ComputePitchInput(const FVector2D& ScreenPosition, const FVector2D& LeaderScreenPosition,
         const FVector2D& ViewportSize, double DeadZonePixels, double RangeFraction, double Sensitivity);
     int32 GetSuccessfulSteeringCount() const { return SuccessfulSteeringCount; }
-    UPROPERTY(EditAnywhere, Category="Cursor", meta=(ClampMin="0"))
+    UPROPERTY(EditAnywhere, Category = "Cursor", meta = (ClampMin = "0"))
     float CursorDeadZone = 24.f;
-    UPROPERTY(EditAnywhere, Category="Cursor", meta=(ClampMin="0", Units="cm"))
+    UPROPERTY(EditAnywhere, Category = "Cursor", meta = (ClampMin = "0", Units = "cm"))
     float HeadingDeadZone = 45.f;
-    UPROPERTY(EditAnywhere, Category="Cursor", meta=(ClampMin="0.01", ClampMax="1"))
+    UPROPERTY(EditAnywhere, Category = "Cursor", meta = (ClampMin = "0.01", ClampMax = "1"))
     float SteeringRangeFraction = 0.35f;
-    UPROPERTY(EditAnywhere, Category="Cursor", meta=(ClampMin="0.01"))
+    UPROPERTY(EditAnywhere, Category = "Cursor", meta = (ClampMin = "0.01"))
     float SteeringSensitivity = 1.f;
 private:
+    // 正式队形按键；1/2/3 不再开关 Boids 规则。
+    void SelectLineFormation();
+    void SelectStreamlinedFormation();
+    void SelectDefenseFormation();
     // 寻找当前三维鱼群，用于重置和调试开关。
     ABoids3DSchoolActor* FindSchool() const;
     // [DEBUG] R 键重置首领与鱼群。

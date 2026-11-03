@@ -34,7 +34,120 @@ namespace
             || FParse::Param(FCommandLine::Get(), TEXT("FishBoids3DScreenshot"));
     }
 
-    
+    // 排序只保存整数键；昂贵的水滴分数在生成候选时计算一次。
+    struct FScoredFormationCell
+    {
+        FIntVector Cell;
+        int64 SortKey = 0;
+    };
+
+    // [DEBUG] 返回 HUD 显示的队形名称。
+    const TCHAR* FormationLabel(EFishFormation Formation)
+    {
+        switch (Formation)
+        {
+        case EFishFormation::Streamlined:
+            return TEXT("Streamlined");
+        case EFishFormation::Defense:
+            return TEXT("Defense");
+        default:
+            return TEXT("Line");
+        }
+    }
+
+    // [核心水滴轮廓] 返回刚好容纳这个格点所需的最小水滴半径。
+    // 局部 +X 是圆头，-X 是尖尾；截面满足：
+    // rho^2 <= (x + 2R)^2 * (1 - x/R) / 4，x 属于 [-2R, R]。
+    double TeardropCellScore(const FIntVector& Cell)
+    {
+        const double X = double(Cell.X);
+        const double RhoSquared = double(Cell.Y) * Cell.Y + double(Cell.Z) * Cell.Z;
+
+        // 轴上使用精确表达式，避免明显边界因三角函数误差改变平局顺序。
+        if (RhoSquared == 0.) { return X >= 0. ? X : -X * 0.5; }
+        if (Cell.X == 0) { return FMath::Sqrt(RhoSquared); }
+
+        // 解 4R^3 - (3x^2 + 4rho^2)R - x^3 = 0 的最大正根。
+        const double A = FMath::Sqrt(X * X + (4. / 3.) * RhoSquared);
+        const double S = X / A;
+        const double Angle = FMath::Acos(FMath::Clamp(S * S * S, -1., 1.)) / 3.;
+        return FMath::Max(0., A * FMath::Cos(Angle));
+    }
+
+    // [核心队形布局] 固定候选及固定总序，人数变化只扩展所选前缀。
+    TArray<FIntVector> MakeFormationCells(bool bCube)
+    {
+        // 水滴尾部长度约为头部的两倍，向 -X 多留空间，避免大队伍被削平尾尖。
+        const int32 MinimumX = bCube ? -8 : -16;
+        constexpr int32 MaximumX = 8;
+        constexpr int32 CrossRadius = 8;
+        constexpr double ScorePrecision = 1000000.;
+
+        TArray<FScoredFormationCell> Candidates;
+        Candidates.Reserve((MaximumX - MinimumX + 1) * 17 * 17);
+        for (int32 X = MinimumX; X <= MaximumX; ++X)
+        {
+            for (int32 Y = -CrossRadius; Y <= CrossRadius; ++Y)
+            {
+                for (int32 Z = -CrossRadius; Z <= CrossRadius; ++Z)
+                {
+                    const FIntVector Cell(X, Y, Z);
+                    const double Score = bCube
+                        ? double(FMath::Max3(FMath::Abs(X), FMath::Abs(Y), FMath::Abs(Z)))
+                        : TeardropCellScore(Cell);
+                    Candidates.Add({ Cell, FMath::RoundToInt64(Score * ScorePrecision) });
+                }
+            }
+        }
+
+        // 量化成整数键后精确比较，避免 epsilon 比较破坏排序的严格弱序。
+        Candidates.Sort([bCube](const FScoredFormationCell& ScoredA, const FScoredFormationCell& ScoredB)
+            {
+                if (ScoredA.SortKey != ScoredB.SortKey) { return ScoredA.SortKey < ScoredB.SortKey; }
+                const FIntVector& A = ScoredA.Cell;
+                const FIntVector& B = ScoredB.Cell;
+                const int32 RadiusA = A.X * A.X + A.Y * A.Y + A.Z * A.Z;
+                const int32 RadiusB = B.X * B.X + B.Y * B.Y + B.Z * B.Z;
+                if (bCube)
+                {
+                    // 防御方阵保持原顺序：同一方壳内角点优先。
+                    if (RadiusA != RadiusB) { return RadiusA > RadiusB; }
+                }
+                else
+                {
+                    if (FMath::Abs(A.X) != FMath::Abs(B.X)) { return FMath::Abs(A.X) > FMath::Abs(B.X); }
+                    if (FMath::Abs(A.Y) != FMath::Abs(B.Y)) { return FMath::Abs(A.Y) > FMath::Abs(B.Y); }
+                }
+
+                static constexpr int32 OctantRank[8] = { 0, 6, 4, 2, 3, 5, 7, 1 };
+                const int32 RankA = OctantRank[(A.X > 0 ? 4 : 0) | (A.Y > 0 ? 2 : 0) | (A.Z > 0 ? 1 : 0)];
+                const int32 RankB = OctantRank[(B.X > 0 ? 4 : 0) | (B.Y > 0 ? 2 : 0) | (B.Z > 0 ? 1 : 0)];
+                if (RankA != RankB) { return RankA < RankB; }
+                if (A.X != B.X) { return A.X < B.X; }
+                if (A.Y != B.Y) { return A.Y < B.Y; }
+                return A.Z < B.Z;
+            });
+
+        TArray<FIntVector> Cells;
+        Cells.Reserve(Candidates.Num());
+        for (const FScoredFormationCell& Candidate : Candidates)
+        {
+            Cells.Add(Candidate.Cell);
+        }
+        return Cells;
+    }
+
+    // 按首次使用分别建立缓存；每帧重建槽位不会重新排序或求三角函数。
+    const TArray<FIntVector>& FormationCells(bool bCube)
+    {
+        if (bCube)
+        {
+            static const TArray<FIntVector> CubeCells = MakeFormationCells(true);
+            return CubeCells;
+        }
+        static const TArray<FIntVector> TeardropCells = MakeFormationCells(false);
+        return TeardropCells;
+    }
 }
 
 ABoids3DLeaderPawn::ABoids3DLeaderPawn()
@@ -55,7 +168,7 @@ ABoids3DLeaderPawn::ABoids3DLeaderPawn()
     static ConstructorHelpers::FObjectFinder<UStaticMesh> Cone(TEXT("/Engine/BasicShapes/Cone.Cone"));
     if (Cone.Succeeded()) { VisualMesh->SetStaticMesh(Cone.Object); }
 
-   
+
 
 }
 
@@ -104,7 +217,10 @@ void ABoids3DLeaderPawn::ResetLeader()
     SetActorRotation(FRotator::ZeroRotator);
     DesiredDirection = FVector::ForwardVector;
     PitchInput = 0.;
-    ActualVelocity = FVector(CruiseSpeed, 0., 0.);
+    RequestedFormationSpeedMultiplier = 1.f;
+    RequestedFormationAccelerationMultiplier = 1.f;
+    EffectiveCruiseSpeed = FMath::Max(0.f, CruiseSpeed);
+    ActualVelocity = FVector(EffectiveCruiseSpeed, 0., 0.);
     TravelledDistance = AccumulatedTurn = 0.;
 }
 
@@ -125,7 +241,13 @@ void ABoids3DLeaderPawn::Tick(float DeltaSeconds)
         Current.Yaw + YawStep, 0.));
     AccumulatedTurn += FMath::Abs(YawStep) + FMath::Abs(PitchStep);
     const FVector Before = GetActorLocation();
-    const FVector Velocity = GetActorForwardVector() * FMath::Max(0.f, CruiseSpeed);
+    // 基础 CruiseSpeed 保持不变；运行时速度有限加速、平滑回到默认速度。
+    const float TargetSpeed = FMath::Max(0.f, CruiseSpeed) * RequestedFormationSpeedMultiplier;
+    const float MaxSpeedChange = FMath::Max(1.f, CruiseAcceleration)
+        * RequestedFormationAccelerationMultiplier * Step;
+    EffectiveCruiseSpeed += FMath::Clamp(
+        TargetSpeed - EffectiveCruiseSpeed, -MaxSpeedChange, MaxSpeedChange);
+    const FVector Velocity = GetActorForwardVector() * EffectiveCruiseSpeed;
     const FVector End = Before + Velocity * Step;
     FBoids3DEnvironmentSettings LeaderBounds = Environment;
     LeaderBounds.Radius = Body->GetScaledSphereRadius();
@@ -185,7 +307,20 @@ void ABoids3DSchoolActor::ResetSchool()
     bHaveSmokeCameraRotation = false;
     bOrthoShot = bSteeringShot = bFinishedSmoke = false;
     if (Leader) { SmokePreviousRotation = Leader->GetActorRotation(); }
+
+    // 重置实验时，重新开始记录首领路线。
+    LeaderTrail.Reset();
+    LeaderTrailDistance = 0.;
+    RecordLeaderTrail();
+
     States.Reset();
+    CurrentFormation = EFishFormation::Line;
+    CompactLocalSlots.Reset();
+    CurrentLocalSlots.Reset();
+    CompactWorldGoals.Reset();
+    CompactGoalVelocities.Reset();
+    bCompactTargetsInitialized = false;
+    if (IsValid(Leader)) { Leader->SetFormationMotion(1.f, 1.f); }
     FishInstances->ClearInstances();
     Directions = FishBoids3D::FibonacciDirections(Environment.DirectionCount);
     const int32 Count = FMath::Clamp(FishCount, 0, 512);//生成0条鱼
@@ -222,6 +357,8 @@ void ABoids3DSchoolActor::ResetSchool()
 void ABoids3DSchoolActor::SimulateStep(double Step)
 {
     if (!Leader) { return; }
+    UpdateFollowStates(Step);
+    const FBoids3DSettings RuntimeSettings = GetRuntimeSettings();
     FCollisionQueryParams Params(SCENE_QUERY_STAT(FishBoids3DFollowers), false, this);
     Params.AddIgnoredActor(Leader);
     Params.bFindInitialOverlaps = true;
@@ -231,6 +368,10 @@ void ABoids3DSchoolActor::SimulateStep(double Step)
     }
     TArray<FVector, TInlineAllocator<128>> Forces;
     Forces.SetNum(States.Num());
+    // 每个固定步重新准备目标，默认都是无效目标。
+    TArray<FBoids3DFormationTarget, TInlineAllocator<128>> Targets;
+    Targets.SetNum(States.Num());
+
     for (int32 Index = 0; Index < States.Num(); ++Index)
     {
         const auto& State = States[Index];
@@ -246,13 +387,77 @@ void ABoids3DSchoolActor::SimulateStep(double Step)
             NextProbeTime[Index] = SimulatedSeconds + FMath::Max(0.016f, Environment.ProbeInterval);
         }
         if (!Environment.bAvoidance) { Probes[Index] = FBoids3DProbe(); }
-        FVector Force = FishBoids3D::ComputeAcceleration(Index, States, Leader->GetActorLocation(),
-            Leader->GetVelocity(), Settings, SimulatedSeconds);
+        FBoids3DFormationTarget& Target = Targets[Index];
+
+        if (State.FollowState == EFishFollowState::Following
+            && CurrentFormation == EFishFormation::Line)
+        {
+            FVector PathDirection;
+
+            // 按加入顺序分配位置，新加入的鱼排在队尾。
+            const double DistanceBehindLeader =
+                FMath::Max(FormationLeaderGap, Settings.SeparationRadius * 1.4f + 20.f)
+                + double(Index) * GetSafeFormationSpacing();
+
+            Target.bValid = SampleLeaderTrail(
+                DistanceBehindLeader,
+                Target.Position,
+                PathDirection);
+
+            if (Target.bValid)
+            {
+                Target.Velocity =
+                    PathDirection * Leader->GetVelocity().Size();
+            }
+        }
+        else if (State.FollowState == EFishFollowState::Following
+            && CurrentFormation != EFishFormation::Line
+            && CompactWorldGoals.IsValidIndex(Index)
+            && CompactGoalVelocities.IsValidIndex(Index))
+        {
+            Target.bValid = true;
+            Target.Position = CompactWorldGoals[Index];
+            Target.Velocity = CompactGoalVelocities[Index];
+        }
+
+        FVector Force;
+
+        if (State.FollowState == EFishFollowState::Straying)
+        {
+            // [迷离运动] 空旷处沿进入迷离时的方向游动。
+            const FVector DesiredVelocity =
+                State.StrayDirection * State.StraySpeed;
+
+            Force = (DesiredVelocity - State.Velocity) * 4.;
+        }
+        else
+        {
+            // [正常运动] 继续使用队形目标及 Boids 规则。
+            Force = FishBoids3D::ComputeAcceleration(
+                Index,
+                States,
+                Leader->GetActorLocation(),
+                Leader->GetVelocity(),
+                RuntimeSettings,
+                SimulatedSeconds,
+                Target);
+        }
         if (Probes[Index].bThreat)
         {
-            // [避障优先] 迫近障碍时降低群体/首领力，避免它们把避障方向抵消。
-            const double Speed = Probes[Index].bHasClearDirection ? Settings.MaxSpeed
-                : Settings.MaxSpeed * FMath::Clamp(Probes[Index].Clearance / Environment.LookAhead, 0., 0.5);
+            // 迷离鱼避障时使用自己的减速上限。
+            const double BaseSpeedLimit =
+                State.FollowState == EFishFollowState::Straying
+                ? State.StraySpeed
+                : double(RuntimeSettings.MaxSpeed);
+
+            const double SpeedLimit = BaseSpeedLimit
+                * FishBoids3D::TurnSpeedScale(
+                    State.Forward, Probes[Index].Direction);
+            const double Speed = Probes[Index].bHasClearDirection
+                ? SpeedLimit
+                : SpeedLimit * FMath::Clamp(
+                    Probes[Index].Clearance / Environment.LookAhead,
+                    0., 0.5);
             Force = Force * 0.15 + (Probes[Index].Direction * Speed - State.Velocity) * 3.;
         }
         Forces[Index] = Force + FishBoids3DEnvironment::BoundaryForce(State.Position, State.Velocity, Environment);
@@ -262,7 +467,25 @@ void ABoids3DSchoolActor::SimulateStep(double Step)
     {
         FBoid3DState& State = States[Index];
         const FVector Start = State.Position;
-        FishBoids3D::Integrate(State, Forces[Index], Settings, Step, Probes[Index].bThreat);
+        const bool bIsStraying =
+            State.FollowState == EFishFollowState::Straying;
+
+        FBoids3DSettings MovementSettings = RuntimeSettings;
+
+        if (bIsStraying)
+        {
+            MovementSettings.MinSpeed = 0.f;
+            MovementSettings.MaxSpeed = FMath::Max(
+                1.f,
+                FMath::Min(RuntimeSettings.MaxSpeed, float(State.StraySpeed)));
+        }
+
+        FishBoids3D::Integrate(
+            State,
+            Forces[Index],
+            MovementSettings,
+            Step,
+            bIsStraying || Probes[Index].bThreat || Targets[Index].bValid);
         const auto Move = FishBoids3DEnvironment::Move(*GetWorld(), Start, State.Position, State.Velocity, Environment, Params);
         State.Position = Move.Position;
         State.Velocity = Move.Velocity;
@@ -311,6 +534,24 @@ float ABoids3DSchoolActor::GetMeanLeaderDistance() const
 // [DEBUG] C 显示全部碰撞球；V 仅显示前三条鱼的球面方向和选中的探路方向。
 void ABoids3DSchoolActor::DrawDebug() const
 {
+    // [DEBUG] 绘制最近的路线，放在逐鱼循环外，0 条鱼也能显示。
+    if (bDrawFormationTrail)
+    {
+        const int32 FirstIndex =
+            FMath::Max(1, LeaderTrail.Num() - 512);
+
+        for (int32 Index = FirstIndex;
+            Index < LeaderTrail.Num(); ++Index)
+        {
+            DrawDebugLine(
+                GetWorld(),
+                LeaderTrail[Index - 1].Position,
+                LeaderTrail[Index].Position,
+                FColor::Yellow,
+                false, 0.f, 0, 2.f);
+        }
+    }
+
     if (bDrawAvoidance)
     {
         const FBox Bounds(Environment.WaterMin, Environment.WaterMax);
@@ -319,6 +560,22 @@ void ABoids3DSchoolActor::DrawDebug() const
     for (int32 Index = 0; Index < States.Num(); ++Index)
     {
         const auto& State = States[Index];
+
+        // [DEBUG] 只在迷离鱼上方显示小标记。
+        if (bDrawFollowState
+            && State.FollowState == EFishFollowState::Straying)
+        {
+            DrawDebugString(
+                GetWorld(),
+                State.Position + FVector(0., 0., 80.),
+                FString::Printf(TEXT("! %.1fs"), State.StrayTime),
+                nullptr,
+                FColor::Orange,
+                0.f,
+                true,
+                0.8f);
+        }
+
         if (bDrawCollision)
         {
             const FColor Color = CollisionFlags[Index] == 2 ? FColor::Red : (CollisionFlags[Index] ? FColor::Orange : FColor::Green);
@@ -343,6 +600,8 @@ void ABoids3DSchoolActor::Tick(float DeltaSeconds)
 {
     Super::Tick(DeltaSeconds);
     if (!Leader || DeltaSeconds <= 0.f) { return; }
+    UpdateFormationRuntime(DeltaSeconds);
+    RecordLeaderTrail();
     Accumulator = FMath::Min(Accumulator + DeltaSeconds, 8. / 60.);
     while (Accumulator >= 1. / 60. - 1.e-9) { SimulateStep(1. / 60.); Accumulator -= 1. / 60.; }
     UpdateInstances(DeltaSeconds);
@@ -350,7 +609,7 @@ void ABoids3DSchoolActor::Tick(float DeltaSeconds)
     if (bSmoke) { UpdateSmokeTest(); }
 }
 
-void ABoids3DSchoolActor::UpdateSmokeTest() 
+void ABoids3DSchoolActor::UpdateSmokeTest()
 {
     LeaderMinZ = FMath::Min(LeaderMinZ, Leader->GetActorLocation().Z);
     LeaderMaxZ = FMath::Max(LeaderMaxZ, Leader->GetActorLocation().Z);
@@ -361,7 +620,7 @@ void ABoids3DSchoolActor::UpdateSmokeTest()
     FCollisionQueryParams LeaderParams(SCENE_QUERY_STAT(FishBoids3DLeaderSmoke), false, Leader);
     bSmokeLeaderValid &= !Leader->GetActorLocation().ContainsNaN() && !Leader->GetVelocity().ContainsNaN()
         && FishBoids3DEnvironment::CenterBounds(LeaderEnvironment).IsInsideOrOn(Leader->GetActorLocation())
-        && Leader->GetVelocity().Size() <= Leader->CruiseSpeed + 0.5
+        && Leader->GetVelocity().Size() <= Leader->GetEffectiveCruiseSpeed() + 0.5
         && FMath::Abs(Rotation.Pitch) <= Leader->MaxPitch + 0.01
         && FMath::Abs(Rotation.Roll) < 0.01
         && FMath::Abs(FMath::FindDeltaAngleDegrees(SmokePreviousRotation.Yaw, Rotation.Yaw)) <= Leader->TurnRate * Step + 0.01
@@ -419,7 +678,7 @@ void ABoids3DSchoolActor::UpdateSmokeTest()
     {
         const auto& State = States[Index];
         bValid &= !State.Position.ContainsNaN() && !State.Velocity.ContainsNaN()
-            && State.Velocity.Size() <= Settings.MaxSpeed + 0.1 && CollisionFlags[Index] != 2
+            && State.Velocity.Size() <= GetRuntimeSettings().MaxSpeed + 0.1 && CollisionFlags[Index] != 2
             && FishBoids3DEnvironment::CenterBounds(Environment).IsInsideOrOn(State.Position)
             && !GetWorld()->OverlapBlockingTestByChannel(State.Position, FQuat::Identity, ECC_Pawn,
                 FCollisionShape::MakeSphere(Environment.Radius), Params);
@@ -464,7 +723,7 @@ void ABoids3DPlayerController::PlayerTick(float DeltaSeconds)
         SmokeTime += DeltaSeconds;
         int32 Width = 0, Height = 0;
         GetViewportSize(Width, Height);
-        const FVector2D Targets[] = {{0.35, 0.70}, {-0.35, -0.70}, {0., 0.}, {0.25, 0.45}};
+        const FVector2D Targets[] = { {0.35, 0.70}, {-0.35, -0.70}, {0., 0.}, {0.25, 0.45} };
         const int32 Phase = FMath::Min(FMath::FloorToInt(SmokeTime / 2.25), 3);
         FVector2D Anchor;
         bHasScreenPosition = Width > 0 && Height > 0
@@ -525,17 +784,16 @@ bool ABoids3DPlayerController::SteerFromScreenPosition(const FVector2D& ScreenPo
     return true;
 }
 
-// 只保留实验重置、碰撞观察及 Boids 规则开关；不再绑定相机切换或键盘游动。
+// 正式队形按键：1 一字、2 流线、3 防御；没有 Hold 或 4 键行为。
 void ABoids3DPlayerController::SetupInputComponent()
 {
     Super::SetupInputComponent();
     InputComponent->BindKey(EKeys::R, IE_Pressed, this, &ABoids3DPlayerController::ResetExperiment);
     InputComponent->BindKey(EKeys::C, IE_Pressed, this, &ABoids3DPlayerController::ToggleCollision);
     InputComponent->BindKey(EKeys::V, IE_Pressed, this, &ABoids3DPlayerController::ToggleAvoidance);
-    InputComponent->BindKey(EKeys::One, IE_Pressed, this, &ABoids3DPlayerController::ToggleSeparation);
-    InputComponent->BindKey(EKeys::Two, IE_Pressed, this, &ABoids3DPlayerController::ToggleAlignment);
-    InputComponent->BindKey(EKeys::Three, IE_Pressed, this, &ABoids3DPlayerController::ToggleCohesion);
-    InputComponent->BindKey(EKeys::Four, IE_Pressed, this, &ABoids3DPlayerController::ToggleLeader);
+    InputComponent->BindKey(EKeys::One, IE_Pressed, this, &ABoids3DPlayerController::SelectLineFormation);
+    InputComponent->BindKey(EKeys::Two, IE_Pressed, this, &ABoids3DPlayerController::SelectStreamlinedFormation);
+    InputComponent->BindKey(EKeys::Three, IE_Pressed, this, &ABoids3DPlayerController::SelectDefenseFormation);
 }
 
 // 找到当前世界里的三维鱼群，不会访问 TEST1 的二维类。
@@ -608,7 +866,7 @@ void ABoids3DHUD::DrawHUD()
         FString::Printf(TEXT("Leader height: %.0f cm | pitch: %.0f deg"),
             School->Leader->GetActorLocation().Z, School->Leader->GetActorRotation().Pitch),
         FString::Printf(TEXT("Fish: %d | depth span: %.0f cm | touching: %d"), School->GetStates().Num(), School->GetDepthSpan(), School->GetBlockedCount()),
-        FString::Printf(TEXT("1-4: rules | Fibonacci rays: %d"), School->Environment.DirectionCount),
+        FString::Printf(TEXT("1 Line | 2 Stream | 3 Defense: %s"), FormationLabel(School->CurrentFormation)),
         FString::Printf(TEXT("Probe queries: %lld | mean distance: %.0f"), School->GetProbeQueries(), School->GetMeanLeaderDistance())
     };
     for (int32 Index = 0; Index < UE_ARRAY_COUNT(Lines); ++Index)
@@ -712,9 +970,10 @@ bool ABoids3DSchoolActor::AddFishToSchool(
         State.Forward = Leader->GetActorForwardVector();
     }
 
-    const double MaxSpeed = FMath::Max(1.0, double(Settings.MaxSpeed));
+    const FBoids3DSettings RuntimeSettings = GetRuntimeSettings();
+    const double MaxSpeed = FMath::Max(1.0, double(RuntimeSettings.MaxSpeed));
     const double MinSpeed =
-        FMath::Clamp(double(Settings.MinSpeed), 0.0, MaxSpeed);
+        FMath::Clamp(double(RuntimeSettings.MinSpeed), 0.0, MaxSpeed);
     const double Speed =
         FMath::Clamp(Leader->GetVelocity().Size(), MinSpeed, MaxSpeed);
 
@@ -756,4 +1015,435 @@ bool ABoids3DSchoolActor::AddFishToSchool(
 int32 ABoids3DSchoolActor::GetFollowerCount() const
 {
     return States.Num();
+}
+
+
+// [队形基础] 记录首领路线，并裁剪过旧的记录。
+void ABoids3DSchoolActor::RecordLeaderTrail()
+{
+    if (!IsValid(Leader) || !GetWorld()) { return; }
+
+    const FVector Position = Leader->GetActorLocation();
+    if (Position.ContainsNaN()) { return; }
+
+    // 第一次记录时，只放下起点。
+    if (LeaderTrail.IsEmpty())
+    {
+        LeaderTrail.Add({ Position, LeaderTrailDistance });
+        return;
+    }
+
+    const FVector PreviousPosition = LeaderTrail.Last().Position;
+    const double SegmentLength =
+        FVector::Distance(PreviousPosition, Position);
+
+    // 和最后一个保存点比较，移动不足 1 cm 时暂不记录。
+    if (SegmentLength < 1.) { return; }
+
+    // 验证两个采样点之间的连线是否被障碍挡住。
+    FCollisionQueryParams Params(
+        SCENE_QUERY_STAT(FishFormationTrail), false, this);
+    Params.AddIgnoredActor(Leader);
+
+    FHitResult Hit;
+    const bool bBlocked = GetWorld()->SweepSingleByChannel(
+        Hit,
+        PreviousPosition,
+        Position,
+        FQuat::Identity,
+        ECC_Pawn,
+        FCollisionShape::MakeSphere(
+            FMath::Clamp(Environment.Radius, 1.f, 500.f)),
+        Params);
+
+    if (bBlocked)
+    {
+        // 这段连线不能使用，从当前位置重新开始记录。
+        LeaderTrail.Reset();
+        LeaderTrailDistance = 0.;
+        LeaderTrail.Add({ Position, 0. });
+
+        // [DEBUG] 红点表示路线在这里重新开始。
+        if (bDrawFormationTrail)
+        {
+            DrawDebugPoint(
+                GetWorld(), Position, 14.f,
+                FColor::Red, false, 1.f);
+        }
+        return;
+    }
+
+    LeaderTrailDistance += SegmentLength;
+    LeaderTrail.Add({ Position, LeaderTrailDistance });
+
+    // 为最长队伍保留路程余量，避免记录无限增长。
+    const double KeepLength = FMath::Max(
+        10000., double(GetSafeFormationSpacing()) * 513.
+        + FMath::Max(FormationLeaderGap, Settings.SeparationRadius * 1.4f + 20.f) + 1000.);
+    const double Cutoff = LeaderTrailDistance - KeepLength;
+
+    int32 RemoveCount = 0;
+    while (RemoveCount + 2 < LeaderTrail.Num()
+        && LeaderTrail[RemoveCount + 1].Distance < Cutoff)
+    {
+        ++RemoveCount;
+    }
+
+    // 另设点数上限，保护内存。
+    RemoveCount = FMath::Max(
+        RemoveCount, LeaderTrail.Num() - 65536);
+
+    if (RemoveCount > 0)
+    {
+        LeaderTrail.RemoveAt(
+            0, RemoveCount, EAllowShrinking::No);
+    }
+}
+
+// [核心队形] 按累计路程寻找目标，不受记录帧数多少的影响。
+bool ABoids3DSchoolActor::SampleLeaderTrail(
+    double DistanceBehindLeader,
+    FVector& OutPosition,
+    FVector& OutDirection) const
+{
+    OutPosition = FVector::ZeroVector;
+    OutDirection = FVector::ForwardVector;
+
+    if (LeaderTrail.Num() < 2
+        || !FMath::IsFinite(DistanceBehindLeader)
+        || DistanceBehindLeader < 0.)
+    {
+        return false;
+    }
+
+    const double TargetDistance =
+        LeaderTrail.Last().Distance - DistanceBehindLeader;
+
+    // 只使用真正记录过的路线，不向后编造位置。
+    if (TargetDistance < LeaderTrail[0].Distance
+        || TargetDistance > LeaderTrail.Last().Distance)
+    {
+        return false;
+    }
+
+    // 二分寻找目标所在的两个路线点。
+    int32 Low = 0;
+    int32 High = LeaderTrail.Num() - 1;
+
+    while (High - Low > 1)
+    {
+        const int32 Middle = Low + (High - Low) / 2;
+
+        if (LeaderTrail[Middle].Distance < TargetDistance)
+        {
+            Low = Middle;
+        }
+        else
+        {
+            High = Middle;
+        }
+    }
+
+    const FLeaderTrailPoint& A = LeaderTrail[Low];
+    const FLeaderTrailPoint& B = LeaderTrail[High];
+    const double SegmentLength = B.Distance - A.Distance;
+
+    if (SegmentLength <= SMALL_NUMBER) { return false; }
+
+    const double Alpha = FMath::Clamp(
+        (TargetDistance - A.Distance) / SegmentLength,
+        0., 1.);
+
+    OutPosition = FMath::Lerp(A.Position, B.Position, Alpha);
+    OutDirection = (B.Position - A.Position).GetSafeNormal();
+
+    return !OutDirection.IsNearlyZero();
+}// [跟随状态] 超距进入迷离，回到较小范围后恢复，迷离期间逐步减速。
+
+
+void ABoids3DSchoolActor::UpdateFollowStates(double Step)
+{
+    if (!IsValid(Leader) || Step <= 0.) { return; }
+
+    const FVector LeaderPosition = Leader->GetActorLocation();
+    const double EnterDistance =
+        FMath::Max(10., double(StrayDistance));
+    const double ReturnDistance = FMath::Clamp(
+        double(RejoinDistance), 0., EnterDistance - 1.);
+    const double SpeedMultiplier =
+        FMath::Clamp(double(StraySpeedMultiplier), 0., 1.);
+
+    for (int32 Index = 0; Index < States.Num(); ++Index)
+    {
+        FBoid3DState& State = States[Index];
+        const double DistanceSquared =
+            FVector::DistSquared(State.Position, LeaderPosition);
+
+        if (State.FollowState == EFishFollowState::Following)
+        {
+            if (DistanceSquared <= FMath::Square(EnterDistance))
+            {
+                State.OutOfRangeTime = 0.;
+                continue;
+            }
+
+            State.OutOfRangeTime += Step;
+
+            if (State.OutOfRangeTime < FMath::Max(0.f, StrayEnterDelay))
+            {
+                continue;
+            }
+
+            State.OutOfRangeTime = 0.;
+            // 只在刚进入迷离时记录一次方向和初速度。
+            State.FollowState = EFishFollowState::Straying;
+            State.StrayTime = 0.;
+            State.StrayDirection = State.Velocity.GetSafeNormal();
+
+            if (State.StrayDirection.IsNearlyZero())
+            {
+                State.StrayDirection = State.Forward.GetSafeNormal(
+                    SMALL_NUMBER, FVector::ForwardVector);
+            }
+
+            State.StrayStartSpeed = State.Velocity.Size();
+            State.StraySpeed = State.StrayStartSpeed;
+
+            Probes[Index] = FBoids3DProbe();
+            NextProbeTime[Index] = SimulatedSeconds;
+        }
+
+        if (DistanceSquared <= FMath::Square(ReturnDistance))
+        {
+            State.FollowState = EFishFollowState::Following;
+            State.StrayTime = 0.;
+
+            Probes[Index] = FBoids3DProbe();
+            NextProbeTime[Index] = SimulatedSeconds;
+            continue;
+        }
+
+        State.StrayTime += Step;
+
+        const double MinimumStraySpeed =
+            State.StrayStartSpeed * SpeedMultiplier;
+
+        State.StraySpeed = FMath::Max(
+            MinimumStraySpeed,
+            State.StraySpeed
+            - double(FMath::Max(0.f, StrayDeceleration)) * Step);
+    }
+}
+
+// 从基础巡航速度计算运行时奖励，不把奖励写回 CruiseSpeed。
+void ABoids3DLeaderPawn::SetFormationMotion(float SpeedMultiplier, float AccelerationMultiplier)
+{
+    RequestedFormationSpeedMultiplier = FMath::IsFinite(SpeedMultiplier)
+        ? FMath::Clamp(SpeedMultiplier, 1.f, 4.f) : 1.f;
+    RequestedFormationAccelerationMultiplier = FMath::IsFinite(AccelerationMultiplier)
+        ? FMath::Clamp(AccelerationMultiplier, 1.f, 8.f) : 1.f;
+}
+
+// 正式切换只改变目标布局与速度需求，绝不重置鱼或迷离状态。
+void ABoids3DSchoolActor::SetFormation(EFishFormation NewFormation)
+{
+    if (NewFormation != EFishFormation::Line
+        && NewFormation != EFishFormation::Streamlined
+        && NewFormation != EFishFormation::Defense) {
+        return;
+    }
+    if (CurrentFormation == NewFormation) { return; }
+    CurrentFormation = NewFormation;
+    bCompactTargetsInitialized = false;
+    if (IsValid(Leader))
+    {
+        FormationFrame = Leader->GetActorQuat();
+        Leader->SetFormationMotion(GetDesiredSpeedMultiplier(), GetDesiredAccelerationMultiplier());
+    }
+    RebuildCompactSlots();
+}
+
+// 迷离成员暂时保留座位，但不再提供流线体加速奖励。
+int32 ABoids3DSchoolActor::GetActiveFollowerCount() const
+{
+    int32 Count = 0;
+    for (const FBoid3DState& State : States)
+    {
+        Count += State.FollowState == EFishFollowState::Following ? 1 : 0;
+    }
+    return Count;
+}
+
+// 捕食结算接口；攻击方需要读取并应用到真正命中的鱼。
+float ABoids3DSchoolActor::GetPredationLossMultiplier() const
+{
+    return CurrentFormation == EFishFormation::Defense && GetActiveFollowerCount() > 0
+        ? FMath::Clamp(DefensePredationLossMultiplier, 0.f, 1.f) : 1.f;
+}
+
+// 击散或冲击结算接口，不直接移动任何鱼。
+float ABoids3DSchoolActor::GetScatterMultiplier() const
+{
+    return CurrentFormation == EFishFormation::Defense && GetActiveFollowerCount() > 0
+        ? FMath::Clamp(DefenseScatterMultiplier, 0.f, 1.f) : 1.f;
+}
+
+// 流线体人数越多，目标巡航速度越高；其他队形恢复基础速度。
+float ABoids3DSchoolActor::GetDesiredSpeedMultiplier() const
+{
+    if (CurrentFormation != EFishFormation::Streamlined) { return 1.f; }
+    return FMath::Clamp(
+        1.f + GetActiveFollowerCount() * FMath::Max(0.f, StreamSpeedBonusPerFish),
+        1.f, FMath::Clamp(StreamMaxSpeedMultiplier, 1.f, 4.f));
+}
+
+// 独立控制加速能力，和最高速度奖励分开。
+float ABoids3DSchoolActor::GetDesiredAccelerationMultiplier() const
+{
+    if (CurrentFormation != EFishFormation::Streamlined) { return 1.f; }
+    return FMath::Clamp(
+        1.f + GetActiveFollowerCount() * FMath::Max(0.f, StreamAccelerationBonusPerFish),
+        1.f, FMath::Clamp(StreamMaxAccelerationMultiplier, 1.f, 8.f));
+}
+
+// 增加追赶余量，离开流线体减速期间也覆盖首领尚未降下来的速度。
+FBoids3DSettings ABoids3DSchoolActor::GetRuntimeSettings() const
+{
+    FBoids3DSettings Result = Settings;
+    float SpeedMultiplier = GetDesiredSpeedMultiplier();
+    if (IsValid(Leader))
+    {
+        // 退出流线体时，跟随鱼速度上限随首领实际减速渐变，不突然截低。
+        SpeedMultiplier = FMath::Max(SpeedMultiplier,
+            Leader->GetEffectiveCruiseSpeed() / FMath::Max(1.f, Leader->CruiseSpeed));
+    }
+    const float AccelerationMultiplier = GetDesiredAccelerationMultiplier();
+    Result.MaxSpeed = FMath::Max(1.f, Settings.MaxSpeed) * SpeedMultiplier;
+    if (IsValid(Leader))
+    {
+        Result.MaxSpeed = FMath::Max(Result.MaxSpeed,
+            Leader->GetEffectiveCruiseSpeed() * FMath::Max(1.15f, FollowerCatchupRatio));
+    }
+    Result.MaxAcceleration = FMath::Max(
+        FMath::Max(1.f, Settings.MaxAcceleration), FMath::Max(1.f, FormationMinAcceleration))
+        * AccelerationMultiplier;
+    Result.MaxTurnRate = FMath::Max(
+        FMath::Max(1.f, Settings.MaxTurnRate), FMath::Max(1.f, FormationMinTurnRate));
+    return Result;
+}
+
+// 固定基础间距，不靠把更多鱼压进同一体积来容纳新成员。
+float ABoids3DSchoolActor::GetSafeFormationSpacing() const
+{
+    return FMath::Max3(
+        FMath::Max(1.f, FormationSpacing),
+        FMath::Max(1.f, Settings.SeparationRadius) * 1.1f,
+        FMath::Clamp(Environment.Radius, 1.f, 500.f) * 2.f + FMath::Max(0.1f, Environment.SkinWidth) * 2.f);
+}
+
+// [核心队形布局] 球形格点拉成长椭球，或按方壳填充立方体。
+void ABoids3DSchoolActor::RebuildCompactSlots()
+{
+    CompactLocalSlots.Reset();
+    if (CurrentFormation == EFishFormation::Line || States.IsEmpty()) { return; }
+    const bool bDefense = CurrentFormation == EFishFormation::Defense;
+    const TArray<FIntVector>& Cells = FormationCells(bDefense);
+    const int32 Count = FMath::Min(States.Num(), Cells.Num());
+    const double Spacing = GetSafeFormationSpacing();
+    const double Aspect = bDefense ? 1. :
+        1. + FMath::Max(0.f, StreamExtraAspect)
+        / (1. + double(Count) / FMath::Max(1.f, StreamRoundnessFishScale));
+    double FrontX = -BIG_NUMBER;
+    CompactLocalSlots.Reserve(Count);
+    for (int32 Index = 0; Index < Count; ++Index)
+    {
+        const FIntVector& Cell = Cells[Index];
+        const FVector Offset(Cell.X * Spacing * Aspect, Cell.Y * Spacing, Cell.Z * Spacing);
+        CompactLocalSlots.Add(Offset);
+        FrontX = FMath::Max(FrontX, Offset.X);
+    }
+    const double Gap = FMath::Max(FormationLeaderGap, Settings.SeparationRadius * 1.4f + 20.f);
+    for (FVector& Slot : CompactLocalSlots)
+    {
+        Slot.X -= FrontX + Gap;
+    }
+}
+
+// [核心队形过渡] 平滑参考朝向、局部形变和世界目标，不瞬移真实鱼。
+void ABoids3DSchoolActor::UpdateFormationRuntime(float DeltaSeconds)
+{
+    if (!IsValid(Leader) || !FMath::IsFinite(DeltaSeconds) || DeltaSeconds <= 0.f) { return; }
+    const double Step = FMath::Min(double(DeltaSeconds), 8. / 60.);
+    Leader->SetFormationMotion(GetDesiredSpeedMultiplier(), GetDesiredAccelerationMultiplier());
+    if (CurrentFormation == EFishFormation::Line)
+    {
+        bCompactTargetsInitialized = false;
+        return;
+    }
+
+    const FQuat DesiredFrame = Leader->GetActorQuat();
+    if (!bCompactTargetsInitialized)
+    {
+        FormationFrame = DesiredFrame;
+        CurrentLocalSlots.Reset();
+        CompactWorldGoals.Reset();
+        CompactGoalVelocities.Reset();
+    }
+    const double Angle = FormationFrame.AngularDistance(DesiredFrame);
+    const double RotationStep = FMath::DegreesToRadians(
+        FMath::Max(1., double(FormationFrameTurnRate))) * Step;
+    if (Angle > 1.e-6)
+    {
+        FormationFrame = FQuat::Slerp(
+            FormationFrame, DesiredFrame, FMath::Min(1., RotationStep / Angle)).GetNormalized();
+    }
+
+    RebuildCompactSlots();
+    const FVector Origin = Leader->GetActorLocation();
+    const int32 OldCount = CurrentLocalSlots.Num();
+    CurrentLocalSlots.SetNum(States.Num());
+    CompactWorldGoals.SetNum(States.Num());
+    CompactGoalVelocities.SetNum(States.Num());
+    for (int32 Index = OldCount; Index < States.Num(); ++Index)
+    {
+        CurrentLocalSlots[Index] = FormationFrame.UnrotateVector(States[Index].Position - Origin);
+        CompactWorldGoals[Index] = States[Index].Position;
+        CompactGoalVelocities[Index] = States[Index].Velocity;
+    }
+    bCompactTargetsInitialized = true;
+
+    const FBoids3DSettings RuntimeSettings = GetRuntimeSettings();
+    const double MaxGoalSpeed = FMath::Min(double(RuntimeSettings.MaxSpeed) * 0.95, FMath::Max(
+        double(Leader->GetEffectiveCruiseSpeed()) * 1.05,
+        double(RuntimeSettings.MaxSpeed) * FMath::Clamp(double(FormationTargetSpeedRatio), 0.5, 0.95)));
+    const double MaxMorphDistance = FMath::Max(1., double(FormationMorphSpeed)) * Step;
+    for (int32 Index = 0; Index < States.Num(); ++Index)
+    {
+        if (!CompactLocalSlots.IsValidIndex(Index)) { continue; }
+        CurrentLocalSlots[Index] +=
+            (CompactLocalSlots[Index] - CurrentLocalSlots[Index]).GetClampedToMaxSize(MaxMorphDistance);
+        const FVector DesiredPosition = Origin + FormationFrame.RotateVector(CurrentLocalSlots[Index]);
+        const FVector PreviousPosition = CompactWorldGoals[Index];
+        CompactWorldGoals[Index] +=
+            (DesiredPosition - PreviousPosition).GetClampedToMaxSize(MaxGoalSpeed * Step);
+        CompactGoalVelocities[Index] = (CompactWorldGoals[Index] - PreviousPosition) / Step;
+    }
+}
+
+// 1：默认一字队形，沿首领真实路线排队。
+void ABoids3DPlayerController::SelectLineFormation()
+{
+    if (auto* School = FindSchool()) { School->SetFormation(EFishFormation::Line); }
+}
+
+// 2：人数越多越接近圆形，同时提高加速与巡航能力。
+void ABoids3DPlayerController::SelectStreamlinedFormation()
+{
+    if (auto* School = FindSchool()) { School->SetFormation(EFishFormation::Streamlined); }
+}
+
+// 3：方形防御队形，巡航目标恢复默认速度。
+void ABoids3DPlayerController::SelectDefenseFormation()
+{
+    if (auto* School = FindSchool()) { School->SetFormation(EFishFormation::Defense); }
 }

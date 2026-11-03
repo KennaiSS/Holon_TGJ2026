@@ -25,8 +25,14 @@ TArray<FVector> FishBoids3D::FibonacciDirections(int32 Count)
 
 // ===== [核心 BOIDS 3D 开始] 纯数学，不查询 UE 场景 =====
 // 为一条鱼合并三维分离、对齐、聚合和首领吸引，所有鱼都读取同一份旧状态。
-FVector FishBoids3D::ComputeAcceleration(int32 Index, const TArray<FBoid3DState>& Snapshot,
-    const FVector& LeaderPosition, const FVector& LeaderVelocity, const FBoids3DSettings& Settings, double Time)
+FVector FishBoids3D::ComputeAcceleration(
+    int32 Index,
+    const TArray<FBoid3DState>& Snapshot,
+    const FVector& LeaderPosition,
+    const FVector& LeaderVelocity,
+    const FBoids3DSettings& Settings,
+    double Time,
+    const FBoids3DFormationTarget& Target)
 {
     if (!Snapshot.IsValidIndex(Index)) { return FVector::ZeroVector; }
     const FBoid3DState& Self = Snapshot[Index];
@@ -39,7 +45,8 @@ FVector FishBoids3D::ComputeAcceleration(int32 Index, const TArray<FBoid3DState>
         if (Other == Index) { continue; }
         FVector Away = Self.Position - Snapshot[Other].Position;
         const double DistanceSquared = Away.SizeSquared();
-        if (DistanceSquared < FMath::Square(Settings.NeighborRadius))
+        if (Snapshot[Other].FollowState == EFishFollowState::Following
+            && DistanceSquared < FMath::Square(Settings.NeighborRadius))
         {
             Positions += Snapshot[Other].Position;
             Velocities += Snapshot[Other].Velocity;
@@ -77,16 +84,39 @@ FVector FishBoids3D::ComputeAcceleration(int32 Index, const TArray<FBoid3DState>
         // 规则 2：对齐邻居的三维平均速度。
         if (Settings.bAlignment)
         {
-            Acceleration += Limit((Velocities / Neighbors - Self.Velocity) * 2., MaxAcceleration) * Settings.AlignmentWeight;
+            // 排队时以自己的路线目标为主，邻居对齐只提供少量帮助。
+            const double AlignmentScale = Target.bValid ? 0.2 : 1.;
+
+            Acceleration += Limit(
+                (Velocities / Neighbors - Self.Velocity) * 2.,
+                MaxAcceleration)
+                * Settings.AlignmentWeight * AlignmentScale;
         }
         // 规则 3：靠近邻居中心，但不能瞬移到中心。
-        if (Settings.bCohesion)
+        if (Settings.bCohesion && !Target.bValid)
         {
             const FVector Offset = Positions / Neighbors - Self.Position;
             Acceleration += Limit((Offset.GetSafeNormal() * MaxSpeed - Self.Velocity) * 2., MaxAcceleration) * Settings.CohesionWeight;
         }
     }
-    if (Settings.bLeaderAttraction)
+
+    if (Target.bValid)
+    {
+        // [核心队形] 跟上目标的移动速度，同时修正位置误差。
+        const FVector Offset = Target.Position - Self.Position;
+        FVector DesiredVelocity = Limit(
+            Target.Velocity + Offset * 2.,
+            MaxSpeed);
+
+        // 目标方向偏离当前朝向越多，越需要先减速。
+        DesiredVelocity *= TurnSpeedScale(
+            Self.Forward, DesiredVelocity);
+
+        Acceleration += Limit(
+            (DesiredVelocity - Self.Velocity) * 4.,
+            MaxAcceleration);
+    }
+    else if (Settings.bLeaderAttraction)
     {
         FVector Offset = LeaderPosition - Self.Position;
         // [立体跟随] 不把所有鱼吸到同一高度；不同鱼有柔和的高度偏好，而不是固定队形槽位。
@@ -95,8 +125,13 @@ FVector FishBoids3D::ComputeAcceleration(int32 Index, const TArray<FBoid3DState>
         const FVector DesiredVelocity = Limit(LeaderVelocity + Offset * 1.1, MaxSpeed);
         Acceleration += Limit((DesiredVelocity - Self.Velocity) * 2., MaxAcceleration) * Settings.LeaderWeight;
     }
-    // 小幅连续转向扰动帮助保持体积；只加力，不直接改位置或绕过碰撞。
-    Acceleration.Z += FMath::Sin(Time * 0.8 + Self.Id * 1.91) * 18.;
+    
+    // 有明确队形目标时，不额外添加上下漂动。
+    if (!Target.bValid)
+    {
+        Acceleration.Z +=
+            FMath::Sin(Time * 0.8 + Self.Id * 1.91) * 18.;
+    }
     return Limit(Acceleration, MaxAcceleration);
 }
 
@@ -135,4 +170,21 @@ FQuat FishBoids3D::FacingRotation(const FVector& Forward, const FQuat& Previous)
     }
     if (Up.IsNearlyZero()) { Up = FVector::RightVector; }
     return FRotationMatrix::MakeFromXZ(Direction, Up.GetSafeNormal()).ToQuat();
+}
+
+// [转弯控制] 直行保持速度，大转弯先减速，保留少量转向速度。
+double FishBoids3D::TurnSpeedScale(
+    const FVector& Forward,
+    const FVector& DesiredDirection)
+{
+    const FVector A = Forward.GetSafeNormal(
+        SMALL_NUMBER, FVector::ForwardVector);
+    const FVector B = DesiredDirection.GetSafeNormal();
+
+    if (B.IsNearlyZero()) { return 1.; }
+
+    const double Facing = FMath::Clamp(
+        FVector::DotProduct(A, B), -1., 1.);
+
+    return FMath::Clamp((Facing + 1.) * 0.5, 0.12, 1.);
 }

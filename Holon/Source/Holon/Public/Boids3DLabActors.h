@@ -32,6 +32,23 @@ struct FLeaderTrailPoint
     double Distance = 0.;
 };
 
+struct FSchoolSuctionSource
+{
+    FVector Origin = FVector::ZeroVector;
+    float Radius = 1.f;
+    float Acceleration = 0.f;
+    double ExpiresAt = 0.;
+};
+
+struct FSchoolEnemyTestSnapshot
+{
+    TArray<FBoid3DState> States;
+    TArray<FLeaderTrailPoint> Trail;
+    double TrailDistance = 0.;
+    int32 NextId = 0;
+    EFishFormation Formation = EFishFormation::Line;
+};
+
 UCLASS()
 class HOLON_API ABoids3DLeaderPawn : public APawn
 {
@@ -49,6 +66,9 @@ public:
     UFUNCTION(BlueprintPure, Category = "Fish|Formation")
     float GetEffectiveCruiseSpeed() const { return EffectiveCruiseSpeed; }
     void ResetLeader();
+    void SetEnemyAcceleration(AActor* Source, const FVector& Acceleration);
+    void ClearEnemyAcceleration(AActor* Source);
+    void ClearEnemyEffects();
     double GetTravelledDistance() const { return TravelledDistance; }
     // [DEBUG] 返回累计转角，验证鼠标确实改变了航向。
     double GetAccumulatedTurn() const { return AccumulatedTurn; }
@@ -75,8 +95,11 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water")
     FBoids3DEnvironmentSettings Environment;
 private:
+    friend class AFishEnemyTestArea;
     FVector InitialLocation = FVector::ZeroVector;
     FVector ActualVelocity = FVector::ZeroVector;
+    TMap<TWeakObjectPtr<AActor>, TPair<FVector, double>> EnemyAccelerations;
+    FVector EnemyVelocity = FVector::ZeroVector;
     float EffectiveCruiseSpeed = 0.f;
     float RequestedFormationSpeedMultiplier = 1.f;
     float RequestedFormationAccelerationMultiplier = 1.f;
@@ -115,6 +138,27 @@ public:
     // 返回当前实际跟随鱼数量，不包含首领。
     UFUNCTION(BlueprintPure, Category = "Fish|Recruitment")
     int32 GetFollowerCount() const;
+
+    UFUNCTION(BlueprintPure, Category = "Fish|Enemies")
+    TArray<int32> FindFishInSphere(FVector Center, float Radius) const;
+    UFUNCTION(BlueprintPure, Category = "Fish|Enemies")
+    TArray<int32> FindFishAlongSegment(FVector Start, FVector End, float Radius) const;
+    UFUNCTION(BlueprintCallable, Category = "Fish|Enemies")
+    int32 ConsumeFish(const TArray<int32>& FishIds, int32 Limit);
+    UFUNCTION(BlueprintCallable, Category = "Fish|Enemies")
+    void ScatterFish(FVector Center, float Radius, FVector Direction, float Strength, float RecoveryTime);
+    UFUNCTION(BlueprintPure, Category = "Fish|Enemies")
+    float GetSchoolSpeed() const;
+    UFUNCTION(BlueprintPure, Category = "Fish|Enemies")
+    int32 GetDisruptedFishCount() const;
+    void SetSuctionSource(AActor* Source, FVector Origin, float Radius, float Acceleration);
+    void ClearSuctionSource(AActor* Source);
+    void ClearEnemyEffects();
+    FSchoolEnemyTestSnapshot CaptureEnemyTestSnapshot() const;
+    void RestoreEnemyTestSnapshot(const FSchoolEnemyTestSnapshot& Snapshot);
+    UFUNCTION(BlueprintCallable, Category = "Enemy Test")
+    void SetEnemyTestFollowers(int32 Count, FVector Center);
+    static FVector CalculateSuction(FVector Position, FVector Origin, float Radius, float Acceleration);
 
     // 切换队形，不重生鱼、不清路线、不重置迷离计时。
     UFUNCTION(BlueprintCallable, Category = "Fish|Formation")
@@ -289,6 +333,8 @@ private:
     // [DEBUG] 运行时截图与回归检查，只在专用命令行开关下执行。
     void UpdateSmokeTest();
     TArray<FBoid3DState> States;
+    TMap<TWeakObjectPtr<AActor>, FSchoolSuctionSource> SuctionSources;
+    void RebuildFollowerStorage();
     int32 NextFishId = 0;//新成员新编号
     TArray<FVector> Directions;
     TArray<FBoids3DProbe> Probes;
@@ -362,6 +408,7 @@ private:
     void ToggleLeader();
     double SmokeTime = 0.;
     int32 SuccessfulSteeringCount = 0;
+    bool bGameViewportFocused = false;
 };
 
 UCLASS()

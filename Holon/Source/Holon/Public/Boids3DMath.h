@@ -66,6 +66,8 @@ struct FBoid3DState
 
     // 连续超出跟随范围的时间，回到范围内便清零。
     double OutOfRangeTime = 0.;
+    double EnemyDisruptionTime = 0.;
+    double EnemyDisruptionDuration = 0.;
 };
 
 // 队形目标：是否可用、应该去哪里、目标正在怎样移动。

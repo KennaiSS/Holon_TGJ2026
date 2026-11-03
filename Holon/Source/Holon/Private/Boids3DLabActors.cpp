@@ -10,6 +10,7 @@
 #include "DrawDebugHelpers.h"
 #include "Engine/Canvas.h"
 #include "Engine/Engine.h"
+#include "Engine/GameViewportClient.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
@@ -22,6 +23,7 @@
 #include "Misc/Paths.h"
 #include "UnrealClient.h"
 #include "UObject/ConstructorHelpers.h"
+#include "Widgets/SViewport.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogFishBoids3D, Log, All);
 
@@ -212,6 +214,7 @@ void ABoids3DLeaderPawn::SetSteeringInput(const FVector& Direction, double Climb
 
 void ABoids3DLeaderPawn::ResetLeader()
 {
+    ClearEnemyEffects();
     if (!bInitialized) { InitialLocation = GetActorLocation(); bInitialized = true; }
     SetActorLocation(InitialLocation);
     SetActorRotation(FRotator::ZeroRotator);
@@ -247,7 +250,22 @@ void ABoids3DLeaderPawn::Tick(float DeltaSeconds)
         * RequestedFormationAccelerationMultiplier * Step;
     EffectiveCruiseSpeed += FMath::Clamp(
         TargetSpeed - EffectiveCruiseSpeed, -MaxSpeedChange, MaxSpeedChange);
-    const FVector Velocity = GetActorForwardVector() * EffectiveCruiseSpeed;
+    FVector EnemyAcceleration = FVector::ZeroVector;
+    const double Now = GetWorld()->GetTimeSeconds();
+    for (auto It = EnemyAccelerations.CreateIterator(); It; ++It)
+    {
+        if (!It.Key().IsValid() || It.Value().Value < Now) { It.RemoveCurrent(); }
+        else { EnemyAcceleration += It.Value().Key; }
+    }
+    if (EnemyAcceleration.IsNearlyZero())
+    {
+        EnemyVelocity = FMath::VInterpTo(EnemyVelocity, FVector::ZeroVector, Step, 6.f);
+    }
+    else
+    {
+        EnemyVelocity = (EnemyVelocity + EnemyAcceleration * Step).GetClampedToMaxSize(500.);
+    }
+    const FVector Velocity = GetActorForwardVector() * EffectiveCruiseSpeed + EnemyVelocity;
     const FVector End = Before + Velocity * Step;
     FBoids3DEnvironmentSettings LeaderBounds = Environment;
     LeaderBounds.Radius = Body->GetScaledSphereRadius();
@@ -297,6 +315,7 @@ void ABoids3DSchoolActor::BeginPlay()
 // 用固定随机种子在首领后方分层错开生成；高度参与算法而不是材质动画。
 void ABoids3DSchoolActor::ResetSchool()
 {
+    ClearEnemyEffects();
     Accumulator = SimulatedSeconds = 0.;
     ProbeQueries = 0;
     BlockedCount = 0;
@@ -460,7 +479,22 @@ void ABoids3DSchoolActor::SimulateStep(double Step)
                     0., 0.5);
             Force = Force * 0.15 + (Probes[Index].Direction * Speed - State.Velocity) * 3.;
         }
-        Forces[Index] = Force + FishBoids3DEnvironment::BoundaryForce(State.Position, State.Velocity, Environment);
+        if (State.EnemyDisruptionTime > 0.)
+        {
+            const double Progress = 1. - State.EnemyDisruptionTime / FMath::Max(0.001, State.EnemyDisruptionDuration);
+            Force *= FMath::Lerp(0.12, 1., FMath::Clamp(Progress, 0., 1.));
+        }
+        FVector Suction = FVector::ZeroVector;
+        const double Now = GetWorld()->GetTimeSeconds();
+        for (const auto& Source : SuctionSources)
+        {
+            if (Source.Key.IsValid() && Source.Value.ExpiresAt >= Now)
+            {
+                Suction += CalculateSuction(State.Position, Source.Value.Origin, Source.Value.Radius,
+                    Source.Value.Acceleration * GetScatterMultiplier());
+            }
+        }
+        Forces[Index] = Force + Suction + FishBoids3DEnvironment::BoundaryForce(State.Position, State.Velocity, Environment);
     }
     BlockedCount = 0;
     for (int32 Index = 0; Index < States.Num(); ++Index)
@@ -471,6 +505,11 @@ void ABoids3DSchoolActor::SimulateStep(double Step)
             State.FollowState == EFishFollowState::Straying;
 
         FBoids3DSettings MovementSettings = RuntimeSettings;
+        if (State.EnemyDisruptionTime > 0.)
+        {
+            MovementSettings.MaxSpeed = FMath::Max(MovementSettings.MaxSpeed, float(State.Velocity.Size()));
+            MovementSettings.MinSpeed = 0.f;
+        }
 
         if (bIsStraying)
         {
@@ -491,6 +530,7 @@ void ABoids3DSchoolActor::SimulateStep(double Step)
         State.Velocity = Move.Velocity;
         if (!State.Velocity.IsNearlyZero()) { State.Forward = State.Velocity.GetSafeNormal(); }
         CollisionFlags[Index] = Move.bUnresolved ? 2 : (Move.BlockingHits > 0 ? 1 : 0);
+        State.EnemyDisruptionTime = FMath::Max(0., State.EnemyDisruptionTime - Step);
         BlockedCount += CollisionFlags[Index] != 0 ? 1 : 0;
     }
     SimulatedSeconds += Step;
@@ -600,6 +640,10 @@ void ABoids3DSchoolActor::Tick(float DeltaSeconds)
 {
     Super::Tick(DeltaSeconds);
     if (!Leader || DeltaSeconds <= 0.f) { return; }
+    for (auto It = SuctionSources.CreateIterator(); It; ++It)
+    {
+        if (!It.Key().IsValid() || It.Value().ExpiresAt < GetWorld()->GetTimeSeconds()) { It.RemoveCurrent(); }
+    }
     UpdateFormationRuntime(DeltaSeconds);
     RecordLeaderTrail();
     Accumulator = FMath::Min(Accumulator + DeltaSeconds, 8. / 60.);
@@ -714,6 +758,21 @@ void ABoids3DPlayerController::BeginPlay()
 void ABoids3DPlayerController::PlayerTick(float DeltaSeconds)
 {
     Super::PlayerTick(DeltaSeconds);
+    if (!bGameViewportFocused && IsLocalController())
+    {
+        if (auto* Viewport = GetWorld()->GetGameViewport())
+        {
+            if (const TSharedPtr<SViewport> Widget = Viewport->GetGameViewportWidget())
+            {
+                FInputModeGameAndUI Mode;
+                Mode.SetWidgetToFocus(Widget);
+                Mode.SetHideCursorDuringCapture(false);
+                Mode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
+                SetInputMode(Mode);
+                bGameViewportFocused = true;
+            }
+        }
+    }
     auto* Leader = Cast<ABoids3DLeaderPawn>(GetPawn());
     if (!Leader) { return; }
     FVector2D ScreenPosition;
@@ -1178,6 +1237,12 @@ void ABoids3DSchoolActor::UpdateFollowStates(double Step)
         FBoid3DState& State = States[Index];
         const double DistanceSquared =
             FVector::DistSquared(State.Position, LeaderPosition);
+
+        if (State.EnemyDisruptionTime > 0.)
+        {
+            State.OutOfRangeTime = 0.;
+            continue;
+        }
 
         if (State.FollowState == EFishFollowState::Following)
         {

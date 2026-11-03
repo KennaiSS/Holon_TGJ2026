@@ -8,10 +8,12 @@
 #include "DrawDebugHelpers.h"
 #include "Engine/Engine.h"
 #include "Engine/LatentActionManager.h"
+#include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "InputCoreTypes.h"
 #include "Kismet/GameplayStatics.h"
+#include "UObject/ConstructorHelpers.h"
 
 AFishEnemyActor::AFishEnemyActor()
 {
@@ -21,10 +23,32 @@ AFishEnemyActor::AFishEnemyActor()
     Body->InitSphereRadius(45.f);
     Body->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     Body->SetCanEverAffectNavigation(false);
+    CaptureCollider = CreateDefaultSubobject<USphereComponent>(TEXT("CaptureCollider"));
+    CaptureCollider->SetupAttachment(Body);
+    ImpactCollider = CreateDefaultSubobject<USphereComponent>(TEXT("ImpactCollider"));
+    ImpactCollider->SetupAttachment(Body);
+    for (auto* Collider : { CaptureCollider.Get(), ImpactCollider.Get() })
+    {
+        Collider->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+        Collider->SetCollisionResponseToAllChannels(ECR_Ignore);
+        Collider->SetGenerateOverlapEvents(false);
+        Collider->SetCanEverAffectNavigation(false);
+    }
     VisualMesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("EnemyFishVisual"));
     VisualMesh->SetupAttachment(Body);
     VisualMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     VisualMesh->SetCanEverAffectNavigation(false);
+    WaterEffects = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("EnemyWaterEffects"));
+    CapturedFishVisuals = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("CapturedFishVisuals"));
+    for (auto* Effect : { WaterEffects.Get(), CapturedFishVisuals.Get() })
+    {
+        Effect->SetupAttachment(Body);
+        Effect->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+        Effect->SetCanEverAffectNavigation(false);
+        Effect->SetCastShadow(false);
+    }
+    static ConstructorHelpers::FObjectFinder<UStaticMesh> Sphere(TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+    if (Sphere.Succeeded()) { WaterEffects->SetStaticMesh(Sphere.Object); }
 }
 
 AFishSmallEnemy::AFishSmallEnemy() {}
@@ -38,7 +62,8 @@ AFishChargeEnemy::AFishChargeEnemy()
     AttackDuration = 1.5f;
     DetectionRadius = 1800.f;
     AttackSpeed = 1400.f;
-    AttackRadius = 180.f;
+    AttackRadius = 220.f;
+    ScatterRadius = 360.f;
     MinFishPerAttack = 3;
     MaxFishPerAttack = 5;
     Body->SetSphereRadius(80.f);
@@ -67,11 +92,14 @@ void AFishEnemyActor::OnConstruction(const FTransform& Transform)
     MeshTransform.SetTranslation(MeshReferenceTransform.GetTranslation() * VisualSize);
     VisualMesh->SetRelativeTransform(MeshTransform);
     for (int32 Index = 0; Index < EnemyMaterials.Num(); ++Index) { VisualMesh->SetMaterial(Index, EnemyMaterials[Index]); }
-    if (Kind == EFishEnemyKind::Suction && VisualMesh->GetStaticMesh())
+    if (VisualMesh->GetStaticMesh())
     {
         const FBoxSphereBounds Bounds = VisualMesh->CalcBounds(VisualMesh->GetRelativeTransform());
         MouthOffset = FMath::Max(100.f, float(Bounds.Origin.X + Bounds.BoxExtent.X * 0.8));
     }
+    CaptureCollider->SetSphereRadius(FMath::Max(1.f, AttackRadius));
+    CaptureCollider->SetRelativeLocation(FVector(MouthOffset * (Kind == EFishEnemyKind::Suction ? 1. : 0.35), 0., 0.));
+    ImpactCollider->SetSphereRadius(FMath::Max(Body->GetUnscaledSphereRadius(), ScatterRadius));
 }
 
 bool AFishEnemyActor::ResolveSchool()
@@ -91,6 +119,7 @@ void AFishEnemyActor::BeginPlay()
     Random.Initialize(RandomSeed);
     if (ResolveSchool())
     {
+        InitializeEffects();
         School->AddTickPrerequisiteActor(this);
         School->Leader->AddTickPrerequisiteActor(this);
     }
@@ -108,6 +137,19 @@ bool AFishEnemyActor::FindTarget(FVector& OutTarget) const
     const TArray<int32> Nearby = School->FindFishInSphere(GetActorLocation(), DetectionRadius);
     if (!Nearby.IsEmpty())
     {
+        if (Kind == EFishEnemyKind::Charge)
+        {
+            FVector Center = FVector::ZeroVector;
+            int32 Count = 0;
+            for (int32 Index = 0; Index < FMath::Min(12, Nearby.Num()); ++Index)
+            {
+                for (const auto& State : School->GetStates())
+                {
+                    if (State.Id == Nearby[Index]) { Center += State.Position; ++Count; break; }
+                }
+            }
+            if (Count > 0) { OutTarget = Center / Count; return true; }
+        }
         for (const auto& State : School->GetStates())
         {
             if (State.Id == Nearby[0]) { OutTarget = State.Position; return true; }
@@ -127,6 +169,7 @@ bool AFishEnemyActor::RequestAttack()
     if (Kind == EFishEnemyKind::Suction && FVector::Dist(GetMouthPosition(), LockedTarget) > SuctionRadius) { return false; }
     Phase = EFishEnemyPhase::Warning;
     PhaseElapsed = 0.f;
+    ContactElapsed = -1.f;
     return true;
 }
 
@@ -138,10 +181,12 @@ void AFishEnemyActor::BeginStrike()
     bScattered = false;
     bSpeedEvaded = false;
     HitFish.Reset();
+    ScatteredFish.Reset();
     ++AttackCount;
     const int32 Minimum = FMath::Max(1, FMath::Min(MinFishPerAttack, MaxFishPerAttack));
     const int32 Maximum = FMath::Max(Minimum, MaxFishPerAttack);
     CaptureLimit = FMath::Clamp(FMath::CeilToInt(Random.RandRange(Minimum, Maximum) * School->GetPredationLossMultiplier()), 0, 512);
+    if (Kind == EFishEnemyKind::Small) { CaptureLimit = 1; }
     StrikeDirection = (LockedTarget - GetActorLocation()).GetSafeNormal(SMALL_NUMBER, GetActorForwardVector());
     SetActorRotation(StrikeDirection.Rotation());
 }
@@ -228,23 +273,47 @@ void AFishEnemyActor::StepEnemy(float Step)
         School->SetSuctionSource(this, Mouth, SuctionRadius, SuctionAcceleration);
         School->Leader->SetEnemyAcceleration(this, ABoids3DSchoolActor::CalculateSuction(School->Leader->GetActorLocation(),
             Mouth, SuctionRadius, SuctionAcceleration * School->GetScatterMultiplier()));
-        CapturedThisAttack += School->ConsumeFish(School->FindFishInSphere(Mouth, AttackRadius), CaptureLimit - CapturedThisAttack);
-        if (CapturedThisAttack >= CaptureLimit || PhaseElapsed >= AttackDuration) { FinishStrike(); }
+        CapturedThisAttack += CaptureFish(School->FindFishInSphere(Mouth, CaptureCollider->GetScaledSphereRadius()), CaptureLimit - CapturedThisAttack);
+        if ((CapturedThisAttack >= CaptureLimit && PhaseElapsed >= 0.6f) || PhaseElapsed >= AttackDuration) { FinishStrike(); }
         return;
     }
     const FVector Start = GetActorLocation();
+    const FVector CaptureStart = CaptureCollider->GetComponentLocation();
     const FVector End = Start + StrikeDirection * AttackSpeed * Step;
     const FVector Moved = MoveEnemy(End);
     if (Kind == EFishEnemyKind::Small && School->GetSchoolSpeed() >= EscapeSpeedThreshold) { bSpeedEvaded = true; }
-    TArray<int32> Hits = School->FindFishAlongSegment(Start, Moved, AttackRadius);
+    TArray<int32> Hits = School->FindFishAlongSegment(CaptureStart, CaptureCollider->GetComponentLocation(),
+        CaptureCollider->GetScaledSphereRadius(), Step);
     Hits.RemoveAll([this](int32 Id) { return HitFish.Contains(Id); });
     if (!Hits.IsEmpty())
     {
         for (int32 Id : Hits) { HitFish.Add(Id); }
-        if (!bSpeedEvaded) { CapturedThisAttack += School->ConsumeFish(Hits, CaptureLimit - CapturedThisAttack); }
-        if (Kind == EFishEnemyKind::Charge && !bScattered)
+        if (!bSpeedEvaded) { CapturedThisAttack += CaptureFish(Hits, CaptureLimit - CapturedThisAttack); }
+        if (Kind == EFishEnemyKind::Small) { FinishStrike(); return; }
+        if (Kind == EFishEnemyKind::Charge && ContactElapsed < 0.f)
         {
-            School->ScatterFish(Moved, ScatterRadius, StrikeDirection, ScatterStrength, RecoveryTime);
+            ContactElapsed = 0.f;
+            PendingImpactStart = Start;
+        }
+    }
+    if (Kind == EFishEnemyKind::Charge && ContactElapsed >= 0.f)
+    {
+        ContactElapsed += Step;
+        if (ContactElapsed >= 0.1f || CapturedThisAttack >= CaptureLimit || !Moved.Equals(End, 1.))
+        {
+            const FVector SweepStart = bScattered ? Start : PendingImpactStart;
+            TArray<int32> ImpactHits = School->FindFishAlongSegment(SweepStart, Moved,
+                ImpactCollider->GetScaledSphereRadius(), Step);
+            ImpactHits.RemoveAll([this](int32 Id) { return ScatteredFish.Contains(Id); });
+            const auto Affected = School->ScatterFishAlongSegment(SweepStart, Moved, ImpactHits,
+                StrikeDirection, ScatterStrength, RecoveryTime);
+            for (int32 Id : Affected) { ScatteredFish.Add(Id); }
+            if (!Affected.IsEmpty() && !bScattered)
+            {
+                ImpactOrigin = Moved;
+                ImpactDirection = StrikeDirection;
+                ImpactAge = 0.f;
+            }
             bScattered = true;
         }
     }
@@ -267,6 +336,14 @@ void AFishEnemyActor::DrawTelegraphs() const
         DrawDebugDirectionalArrow(GetWorld(), GetActorLocation(), GetActorLocation() + Direction * AttackSpeed * AttackDuration,
             120.f, Color, false, 0.f, 0, 5.f);
     }
+    if (School->bDrawCollision)
+    {
+        DrawDebugSphere(GetWorld(), CaptureCollider->GetComponentLocation(), CaptureCollider->GetScaledSphereRadius(), 20, FColor::Red);
+        if (Kind == EFishEnemyKind::Charge)
+        {
+            DrawDebugSphere(GetWorld(), ImpactCollider->GetComponentLocation(), ImpactCollider->GetScaledSphereRadius(), 20, FColor::Orange);
+        }
+    }
 }
 
 void AFishEnemyActor::Tick(float DeltaSeconds)
@@ -280,6 +357,7 @@ void AFishEnemyActor::Tick(float DeltaSeconds)
         TickAccumulator -= 1. / 60.;
     }
     DrawTelegraphs();
+    UpdateEffects(DeltaSeconds);
 }
 
 void AFishEnemyActor::ResetEnemy()
@@ -287,10 +365,16 @@ void AFishEnemyActor::ResetEnemy()
     ClearForces();
     Phase = EFishEnemyPhase::Idle;
     PhaseElapsed = 0.f;
+    ContactElapsed = -1.f;
     TickAccumulator = 0.;
     CapturedThisAttack = AttackCount = CaptureLimit = 0;
     bSpeedEvaded = bScattered = false;
     HitFish.Reset();
+    ScatteredFish.Reset();
+    CaptureVisuals.Reset();
+    WaterEffects->ClearInstances();
+    CapturedFishVisuals->ClearInstances();
+    ImpactAge = 1.f;
     Random.Initialize(RandomSeed);
     if (bHasHome) { SetActorTransform(HomeTransform); }
 }

@@ -1,6 +1,23 @@
 #include "Boids3DLabActors.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Engine/World.h"
+#include "CollisionQueryParams.h"
+
+namespace
+{
+    bool ContactTime(const FVector& Start, const FVector& Delta, double Radius, double& Time)
+    {
+        const double C = Start.SizeSquared() - Radius * Radius;
+        if (C <= 0.) { Time = 0.; return true; }
+        const double A = Delta.SizeSquared();
+        const double B = FVector::DotProduct(Start, Delta);
+        if (A < SMALL_NUMBER || B >= 0.) { return false; }
+        const double Discriminant = B * B - A * C;
+        if (Discriminant < 0.) { return false; }
+        Time = (-B - FMath::Sqrt(Discriminant)) / A;
+        return Time >= 0. && Time <= 1.;
+    }
+}
 
 void ABoids3DLeaderPawn::SetEnemyAcceleration(AActor* Source, const FVector& Acceleration)
 {
@@ -28,7 +45,7 @@ FVector ABoids3DSchoolActor::CalculateSuction(FVector Position, FVector Origin, 
     const FVector Delta = Origin - Position;
     const double Distance = Delta.Size();
     if (Distance >= Radius || Distance < SMALL_NUMBER) { return FVector::ZeroVector; }
-    return Delta / Distance * double(Acceleration) * FMath::Square(1. - Distance / Radius);
+    return Delta / Distance * double(Acceleration) * (1. - Distance / Radius);
 }
 
 TArray<int32> ABoids3DSchoolActor::FindFishInSphere(FVector Center, float Radius) const
@@ -37,7 +54,7 @@ TArray<int32> ABoids3DSchoolActor::FindFishInSphere(FVector Center, float Radius
     if (Center.ContainsNaN() || !FMath::IsFinite(Radius) || Radius < 0.f) { return Indices; }
     for (int32 Index = 0; Index < States.Num(); ++Index)
     {
-        if (FVector::DistSquared(States[Index].Position, Center) <= FMath::Square(double(Radius))) { Indices.Add(Index); }
+        if (FVector::DistSquared(States[Index].Position, Center) <= FMath::Square(double(Radius + GetFishCollisionRadius()))) { Indices.Add(Index); }
     }
     Indices.Sort([this, Center](int32 A, int32 B)
     {
@@ -50,18 +67,18 @@ TArray<int32> ABoids3DSchoolActor::FindFishInSphere(FVector Center, float Radius
     return Ids;
 }
 
-TArray<int32> ABoids3DSchoolActor::FindFishAlongSegment(FVector Start, FVector End, float Radius) const
+TArray<int32> ABoids3DSchoolActor::FindFishAlongSegment(FVector Start, FVector End, float Radius, float FishDeltaTime) const
 {
     TArray<int32> Ids;
-    if (Start.ContainsNaN() || End.ContainsNaN() || !FMath::IsFinite(Radius) || Radius < 0.f) { return Ids; }
+    if (Start.ContainsNaN() || End.ContainsNaN() || !FMath::IsFinite(Radius) || Radius < 0.f
+        || !FMath::IsFinite(FishDeltaTime)) { return Ids; }
     const FVector Segment = End - Start;
-    const double LengthSquared = Segment.SizeSquared();
     TArray<TPair<double, int32>> Hits;
     for (const FBoid3DState& State : States)
     {
-        const double Alpha = LengthSquared > SMALL_NUMBER
-            ? FMath::Clamp(FVector::DotProduct(State.Position - Start, Segment) / LengthSquared, 0., 1.) : 0.;
-        if (FVector::DistSquared(State.Position, Start + Segment * Alpha) <= FMath::Square(double(Radius)))
+        double Alpha = 0.;
+        const FVector RelativeMotion = Segment - State.Velocity * FMath::Max(0.f, FishDeltaTime);
+        if (ContactTime(Start - State.Position, RelativeMotion, Radius + GetFishCollisionRadius(), Alpha))
         {
             Hits.Emplace(Alpha, State.Id);
         }
@@ -89,19 +106,87 @@ void ABoids3DSchoolActor::ScatterFish(FVector Center, float Radius, FVector Dire
 {
     if (Center.ContainsNaN() || Direction.ContainsNaN() || !FMath::IsFinite(Radius)
         || !FMath::IsFinite(Strength) || !FMath::IsFinite(RecoveryTime) || Radius <= 0.f) { return; }
-    const double Resistance = GetScatterMultiplier();
+    ScatterFishAlongSegment(Center, Center, FindFishInSphere(Center, Radius), Direction, Strength, RecoveryTime);
+}
+
+TArray<int32> ABoids3DSchoolActor::ScatterFishAlongSegment(FVector Start, FVector End, const TArray<int32>& FishIds,
+    FVector Direction, float Strength, float RecoveryTime)
+{
+    TArray<int32> Affected;
+    if (Start.ContainsNaN() || End.ContainsNaN() || Direction.ContainsNaN() || !FMath::IsFinite(Strength)
+        || !FMath::IsFinite(RecoveryTime) || Strength <= 0.f || RecoveryTime <= 0.f) { return Affected; }
+    const TSet<int32> Candidates(FishIds);
     const FVector Forward = Direction.GetSafeNormal(SMALL_NUMBER, FVector::ForwardVector);
+    const FVector Right = FVector::CrossProduct(FVector::UpVector, Forward).GetSafeNormal(SMALL_NUMBER, FVector::RightVector);
+    const FVector Up = FVector::CrossProduct(Forward, Right).GetSafeNormal(SMALL_NUMBER, FVector::UpVector);
     for (FBoid3DState& State : States)
     {
-        const FVector Delta = State.Position - Center;
-        if (Delta.SizeSquared() > FMath::Square(double(Radius))) { continue; }
-        FVector Away = Delta.GetSafeNormal(SMALL_NUMBER, FVector::RightVector);
-        Away = (Away + Forward * 0.5).GetSafeNormal();
-        State.Velocity += Away * FMath::Max(0.f, Strength) * Resistance;
+        if (!Candidates.Contains(State.Id)) { continue; }
+        const FVector Closest = FMath::ClosestPointOnSegment(State.Position, Start, End);
+        const FVector Offset = State.Position - Closest;
+        const double Side = FVector::DotProduct(Offset, Right);
+        const double Sign = FMath::Abs(Side) < GetFishCollisionRadius() * 0.2
+            ? ((State.Id & 1) ? 1. : -1.) : FMath::Sign(Side);
+        const double Lift = FMath::Clamp(FVector::DotProduct(Offset, Up) / (GetFishCollisionRadius() * 3.), -0.22, 0.22);
+        const FVector Away = (Right * Sign + Up * Lift + Forward * 0.15).GetSafeNormal();
+        const FVector Impulse = (Away * Strength * GetScatterMultiplier()).GetClampedToMaxSize(800.);
+        const FVector Previous = State.EnemyVelocity;
+        if (Previous.IsNearlyZero()) { State.SwimForward = State.Forward; }
+        State.EnemyVelocity = (Previous + Impulse).GetClampedToMaxSize(800.);
+        State.Velocity += State.EnemyVelocity - Previous;
         State.FollowState = EFishFollowState::Following;
         State.OutOfRangeTime = 0.;
-        State.EnemyDisruptionDuration = FMath::Max(0.f, RecoveryTime);
+        State.bEnemyRejoining = true;
+        State.EnemyDisruptionDuration = RecoveryTime;
         State.EnemyDisruptionTime = State.EnemyDisruptionDuration;
+        Affected.Add(State.Id);
+    }
+    return Affected;
+}
+
+void ABoids3DSchoolActor::ResolveEnemyContacts()
+{
+    if (!GetWorld()) { return; }
+    if (!States.ContainsByPredicate([](const FBoid3DState& State)
+        { return State.EnemyDisruptionTime > 0. || State.EnemyVelocity.SizeSquared() >= 100.; })) { return; }
+    const double Diameter = GetFishCollisionRadius() * 2. + FMath::Max(0.1f, Environment.SkinWidth);
+    FCollisionQueryParams Params(SCENE_QUERY_STAT(FishEnemySeparation), false, this);
+    if (IsValid(Leader)) { Params.AddIgnoredActor(Leader); }
+    for (int32 Pass = 0; Pass < 2; ++Pass)
+    {
+        for (int32 A = 0; A < States.Num(); ++A)
+        {
+            for (int32 B = A + 1; B < States.Num(); ++B)
+            {
+                auto& First = States[A];
+                auto& Second = States[B];
+                if (First.EnemyDisruptionTime <= 0. && Second.EnemyDisruptionTime <= 0.
+                    && First.EnemyVelocity.SizeSquared() < 100. && Second.EnemyVelocity.SizeSquared() < 100.) { continue; }
+                const FVector Delta = First.Position - Second.Position;
+                const double Distance = Delta.Size();
+                if (Distance >= Diameter) { continue; }
+                const FVector Normal = Delta.GetSafeNormal(SMALL_NUMBER, ((First.Id ^ Second.Id) & 1) ? FVector::RightVector : FVector::UpVector);
+                const FVector Correction = Normal * ((Diameter - Distance) * 0.5 + 0.1);
+                const auto FirstMove = FishBoids3DEnvironment::Move(*GetWorld(), First.Position, First.Position + Correction,
+                    First.Velocity, Environment, Params);
+                const auto SecondMove = FishBoids3DEnvironment::Move(*GetWorld(), Second.Position, Second.Position - Correction,
+                    Second.Velocity, Environment, Params);
+                First.Position = FirstMove.Position;
+                Second.Position = SecondMove.Position;
+                const double Closing = FVector::DotProduct(First.EnemyVelocity - Second.EnemyVelocity, Normal);
+                if (Closing < 0.)
+                {
+                    if (First.EnemyVelocity.IsNearlyZero()) { First.SwimForward = First.Forward; }
+                    if (Second.EnemyVelocity.IsNearlyZero()) { Second.SwimForward = Second.Forward; }
+                    const FVector Transfer = Normal * FMath::Min(-Closing * 0.5, 180.);
+                    First.EnemyVelocity += Transfer;
+                    Second.EnemyVelocity -= Transfer;
+                    First.Velocity += Transfer;
+                    Second.Velocity -= Transfer;
+                }
+                First.bEnemyRejoining = Second.bEnemyRejoining = true;
+            }
+        }
     }
 }
 
@@ -138,7 +223,14 @@ void ABoids3DSchoolActor::ClearSuctionSource(AActor* Source)
 void ABoids3DSchoolActor::ClearEnemyEffects()
 {
     SuctionSources.Reset();
-    for (auto& State : States) { State.EnemyDisruptionTime = State.EnemyDisruptionDuration = 0.; }
+    for (auto& State : States)
+    {
+        State.Velocity -= State.EnemyVelocity;
+        State.EnemyVelocity = FVector::ZeroVector;
+        State.SwimForward = State.Forward;
+        State.EnemyDisruptionTime = State.EnemyDisruptionDuration = 0.;
+        State.bEnemyRejoining = false;
+    }
 }
 
 void ABoids3DSchoolActor::RebuildFollowerStorage()

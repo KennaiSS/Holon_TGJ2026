@@ -142,11 +142,14 @@ public:
     UFUNCTION(BlueprintPure, Category = "Fish|Enemies")
     TArray<int32> FindFishInSphere(FVector Center, float Radius) const;
     UFUNCTION(BlueprintPure, Category = "Fish|Enemies")
-    TArray<int32> FindFishAlongSegment(FVector Start, FVector End, float Radius) const;
+    TArray<int32> FindFishAlongSegment(FVector Start, FVector End, float Radius, float FishDeltaTime = 0.f) const;
     UFUNCTION(BlueprintCallable, Category = "Fish|Enemies")
     int32 ConsumeFish(const TArray<int32>& FishIds, int32 Limit);
     UFUNCTION(BlueprintCallable, Category = "Fish|Enemies")
     void ScatterFish(FVector Center, float Radius, FVector Direction, float Strength, float RecoveryTime);
+    TArray<int32> ScatterFishAlongSegment(FVector Start, FVector End, const TArray<int32>& FishIds,
+        FVector Direction, float Strength, float RecoveryTime);
+    float GetFishCollisionRadius() const { return FMath::Clamp(Environment.Radius, 1.f, 500.f); }
     UFUNCTION(BlueprintPure, Category = "Fish|Enemies")
     float GetSchoolSpeed() const;
     UFUNCTION(BlueprintPure, Category = "Fish|Enemies")
@@ -335,6 +338,7 @@ private:
     TArray<FBoid3DState> States;
     TMap<TWeakObjectPtr<AActor>, FSchoolSuctionSource> SuctionSources;
     void RebuildFollowerStorage();
+    void ResolveEnemyContacts();
     int32 NextFishId = 0;//新成员新编号
     TArray<FVector> Directions;
     TArray<FBoids3DProbe> Probes;

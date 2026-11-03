@@ -7,8 +7,16 @@
 
 class UStaticMeshComponent;
 class UStaticMesh;
+class UInstancedStaticMeshComponent;
+class UMaterialInstanceDynamic;
 class USphereComponent;
 class AFishEnemyTestArea;
+
+struct FEnemyCapturedVisual
+{
+    FTransform Start;
+    float Age = 0.f;
+};
 
 UENUM(BlueprintType)
 enum class EFishEnemyKind : uint8
@@ -49,6 +57,10 @@ public:
 
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Enemy")
     TObjectPtr<USphereComponent> Body;
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Enemy|Collision")
+    TObjectPtr<USphereComponent> CaptureCollider;
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Enemy|Collision")
+    TObjectPtr<USphereComponent> ImpactCollider;
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Enemy")
     TObjectPtr<UStaticMeshComponent> VisualMesh;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Enemy|Visual")
@@ -92,19 +104,25 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Enemy|Scatter", meta = (ClampMin = "0"))
     float ScatterRadius = 650.f;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Enemy|Scatter", meta = (ClampMin = "0"))
-    float ScatterStrength = 650.f;
+    float ScatterStrength = 1200.f;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Enemy|Scatter", meta = (ClampMin = "0"))
     float RecoveryTime = 1.5f;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Enemy|Suction", meta = (ClampMin = "1"))
     float SuctionRadius = 1400.f;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Enemy|Suction", meta = (ClampMin = "0"))
-    float SuctionAcceleration = 650.f;
+    float SuctionAcceleration = 1100.f;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Enemy|Suction", meta = (ClampMin = "0"))
     float ApproachSpeed = 90.f;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Enemy|Suction", meta = (ClampMin = "0"))
     float MouthOffset = 250.f;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Enemy|Visual")
     bool bShowAttackTelegraphs = true;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Enemy|Visual")
+    TObjectPtr<UMaterialInterface> WaterEffectMaterial;
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Enemy|Visual")
+    TObjectPtr<UInstancedStaticMeshComponent> WaterEffects;
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Enemy|Visual")
+    TObjectPtr<UInstancedStaticMeshComponent> CapturedFishVisuals;
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Enemy")
     int32 CapturedThisAttack = 0;
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Enemy")
@@ -121,17 +139,29 @@ private:
     void FinishStrike();
     void ClearForces();
     void DrawTelegraphs() const;
+    int32 CaptureFish(const TArray<int32>& FishIds, int32 Limit);
+    void InitializeEffects();
+    void UpdateEffects(float DeltaSeconds);
     FVector MoveEnemy(FVector DesiredPosition);
     FTransform HomeTransform;
     FVector LockedTarget = FVector::ZeroVector;
     FVector StrikeDirection = FVector::ForwardVector;
     float PhaseElapsed = 0.f;
+    float ContactElapsed = -1.f;
+    FVector PendingImpactStart = FVector::ZeroVector;
     double TickAccumulator = 0.;
     int32 CaptureLimit = 0;
     bool bScattered = false;
     bool bHasHome = false;
     FRandomStream Random;
     TSet<int32> HitFish;
+    TSet<int32> ScatteredFish;
+    TArray<FEnemyCapturedVisual> CaptureVisuals;
+    FVector ImpactOrigin = FVector::ZeroVector;
+    FVector ImpactDirection = FVector::ForwardVector;
+    float ImpactAge = 1.f;
+    UPROPERTY()
+    TObjectPtr<UMaterialInstanceDynamic> VisualMaterial;
 };
 
 UCLASS(Blueprintable)

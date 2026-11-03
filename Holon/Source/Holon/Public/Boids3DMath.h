@@ -68,6 +68,9 @@ struct FBoid3DState
     double OutOfRangeTime = 0.;
     double EnemyDisruptionTime = 0.;
     double EnemyDisruptionDuration = 0.;
+    FVector EnemyVelocity = FVector::ZeroVector;
+    FVector SwimForward = FVector::ForwardVector;
+    bool bEnemyRejoining = false;
 };
 
 // 队形目标：是否可用、应该去哪里、目标正在怎样移动。

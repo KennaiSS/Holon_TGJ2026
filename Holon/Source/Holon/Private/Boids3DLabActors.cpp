@@ -387,6 +387,20 @@ void ABoids3DSchoolActor::SimulateStep(double Step)
     }
     TArray<FVector, TInlineAllocator<128>> Forces;
     Forces.SetNum(States.Num());
+    TArray<FVector, TInlineAllocator<128>> SuctionForces;
+    SuctionForces.SetNum(States.Num());
+    TArray<FBoid3DState> SwimmingStates;
+    const bool bExternalMotion = !SuctionSources.IsEmpty() || States.ContainsByPredicate(
+        [](const FBoid3DState& State) { return !State.EnemyVelocity.IsNearlyZero(); });
+    if (bExternalMotion)
+    {
+        SwimmingStates = States;
+        for (auto& State : SwimmingStates)
+        {
+            if (!State.EnemyVelocity.IsNearlyZero()) { State.Forward = State.SwimForward; }
+            State.Velocity -= State.EnemyVelocity;
+        }
+    }
     // 每个固定步重新准备目标，默认都是无效目标。
     TArray<FBoids3DFormationTarget, TInlineAllocator<128>> Targets;
     Targets.SetNum(States.Num());
@@ -454,7 +468,7 @@ void ABoids3DSchoolActor::SimulateStep(double Step)
             // [正常运动] 继续使用队形目标及 Boids 规则。
             Force = FishBoids3D::ComputeAcceleration(
                 Index,
-                States,
+                bExternalMotion ? SwimmingStates : States,
                 Leader->GetActorLocation(),
                 Leader->GetVelocity(),
                 RuntimeSettings,
@@ -481,10 +495,13 @@ void ABoids3DSchoolActor::SimulateStep(double Step)
         }
         if (State.EnemyDisruptionTime > 0.)
         {
-            const double Progress = 1. - State.EnemyDisruptionTime / FMath::Max(0.001, State.EnemyDisruptionDuration);
-            Force *= FMath::Lerp(0.12, 1., FMath::Clamp(Progress, 0., 1.));
+            const double Hold = FMath::Min(0.4, State.EnemyDisruptionDuration * 0.45);
+            const double Elapsed = State.EnemyDisruptionDuration - State.EnemyDisruptionTime;
+            const double Progress = FMath::Clamp((Elapsed - Hold) / FMath::Max(0.001, State.EnemyDisruptionDuration - Hold), 0., 1.);
+            Force *= Progress * Progress * (3. - 2. * Progress);
         }
         FVector Suction = FVector::ZeroVector;
+        double SuctionInfluence = 0.;
         const double Now = GetWorld()->GetTimeSeconds();
         for (const auto& Source : SuctionSources)
         {
@@ -492,9 +509,13 @@ void ABoids3DSchoolActor::SimulateStep(double Step)
             {
                 Suction += CalculateSuction(State.Position, Source.Value.Origin, Source.Value.Radius,
                     Source.Value.Acceleration * GetScatterMultiplier());
+                SuctionInfluence = FMath::Max(SuctionInfluence,
+                    FMath::Clamp(1. - FVector::Distance(State.Position, Source.Value.Origin) / Source.Value.Radius, 0., 1.));
             }
         }
-        Forces[Index] = Force + Suction + FishBoids3DEnvironment::BoundaryForce(State.Position, State.Velocity, Environment);
+        SuctionForces[Index] = Suction;
+        Forces[Index] = Force * (1. - SuctionInfluence * 0.85)
+            + FishBoids3DEnvironment::BoundaryForce(State.Position, State.Velocity, Environment);
     }
     BlockedCount = 0;
     for (int32 Index = 0; Index < States.Num(); ++Index)
@@ -507,7 +528,6 @@ void ABoids3DSchoolActor::SimulateStep(double Step)
         FBoids3DSettings MovementSettings = RuntimeSettings;
         if (State.EnemyDisruptionTime > 0.)
         {
-            MovementSettings.MaxSpeed = FMath::Max(MovementSettings.MaxSpeed, float(State.Velocity.Size()));
             MovementSettings.MinSpeed = 0.f;
         }
 
@@ -519,20 +539,56 @@ void ABoids3DSchoolActor::SimulateStep(double Step)
                 FMath::Min(RuntimeSettings.MaxSpeed, float(State.StraySpeed)));
         }
 
+        if (State.EnemyVelocity.IsNearlyZero()) { State.SwimForward = State.Forward; }
+        State.Velocity -= State.EnemyVelocity;
+        State.Forward = State.SwimForward;
         FishBoids3D::Integrate(
             State,
             Forces[Index],
             MovementSettings,
             Step,
             bIsStraying || Probes[Index].bThreat || Targets[Index].bValid);
+        State.SwimForward = State.Forward;
+        if (!SuctionForces[Index].IsNearlyZero())
+        {
+            State.EnemyVelocity = (State.EnemyVelocity + SuctionForces[Index] * Step).GetClampedToMaxSize(800.);
+            State.bEnemyRejoining = true;
+        }
+        else
+        {
+            const double Elapsed = State.EnemyDisruptionDuration - State.EnemyDisruptionTime;
+            const double Hold = FMath::Min(0.4, State.EnemyDisruptionDuration * 0.45);
+            const double Damping = State.EnemyDisruptionTime > 0. ? (Elapsed < Hold ? 0. : 4.) : 6.;
+            State.EnemyVelocity *= FMath::Exp(-Damping * Step);
+            if (State.EnemyVelocity.SizeSquared() < 0.25) { State.EnemyVelocity = FVector::ZeroVector; }
+        }
+        State.Position += State.EnemyVelocity * Step;
+        State.Velocity += State.EnemyVelocity;
+        const FVector RequestedVelocity = State.Velocity;
         const auto Move = FishBoids3DEnvironment::Move(*GetWorld(), Start, State.Position, State.Velocity, Environment, Params);
         State.Position = Move.Position;
         State.Velocity = Move.Velocity;
+        if (Move.bUnresolved) { State.EnemyVelocity = FVector::ZeroVector; }
+        else if (Move.BlockingHits > 0)
+        {
+            const FVector Normal = (RequestedVelocity - Move.Velocity).GetSafeNormal();
+            State.EnemyVelocity = FVector::VectorPlaneProject(State.EnemyVelocity, Normal);
+        }
         if (!State.Velocity.IsNearlyZero()) { State.Forward = State.Velocity.GetSafeNormal(); }
         CollisionFlags[Index] = Move.bUnresolved ? 2 : (Move.BlockingHits > 0 ? 1 : 0);
         State.EnemyDisruptionTime = FMath::Max(0., State.EnemyDisruptionTime - Step);
+        if (State.bEnemyRejoining && State.EnemyDisruptionTime <= 0. && SuctionForces[Index].IsNearlyZero())
+        {
+            const double Distance = Targets[Index].bValid ? FVector::Distance(State.Position, Targets[Index].Position)
+                : FVector::Distance(State.Position, Leader->GetActorLocation());
+            if (Distance < FMath::Max(double(GetSafeFormationSpacing()) * 1.5, double(GetFishCollisionRadius()) * 3.))
+            {
+                State.bEnemyRejoining = false;
+            }
+        }
         BlockedCount += CollisionFlags[Index] != 0 ? 1 : 0;
     }
+    ResolveEnemyContacts();
     SimulatedSeconds += Step;
 }
 
@@ -1238,8 +1294,9 @@ void ABoids3DSchoolActor::UpdateFollowStates(double Step)
         const double DistanceSquared =
             FVector::DistSquared(State.Position, LeaderPosition);
 
-        if (State.EnemyDisruptionTime > 0.)
+        if (State.EnemyDisruptionTime > 0. || State.bEnemyRejoining)
         {
+            State.FollowState = EFishFollowState::Following;
             State.OutOfRangeTime = 0.;
             continue;
         }

@@ -3,6 +3,7 @@
 #include "FishEnemyActors.h"
 #include "Components/InputComponent.h"
 #include "Components/BoxComponent.h"
+#include "Components/SphereComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerInput.h"
@@ -322,6 +323,177 @@ bool FFishWhalePullMotionTest::RunTest(const FString& Parameters)
         }
         TestTrue(FString::Printf(TEXT("Suction visibly moves fish against normal following at %.0f FPS"), Rate),
             FVector::Distance(Scene.School->GetStates()[0].Position, Mouth) < InitialDistance - 120.);
+    }
+    return true;
+}
+
+
+// [队形回归测试] 验证目标围绕首领留空、奇偶人数居中，以及人数变化时只调整队尾。
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFishDefenseLeaderCenteredTest, "Holon.Formations.DefenseLeaderCentered",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFishDefenseLeaderCenteredTest::RunTest(const FString& Parameters)
+{
+    FEnemyWorld Scene;
+    constexpr double Tolerance = 0.0001;
+    const double SafeSpacing = FMath::Max3(
+        double(FMath::Max(1.f, Scene.School->FormationSpacing)),
+        double(FMath::Max(1.f, Scene.School->Settings.SeparationRadius)) * 1.1,
+        double(Scene.School->GetFishCollisionRadius()) * 2.
+            + double(FMath::Max(0.1f, Scene.School->Environment.SkinWidth)) * 2.);
+    const double Gap = FMath::Max(double(Scene.School->FormationLeaderGap),
+        double(Scene.School->Settings.SeparationRadius) * 1.4 + 20.);
+    const double PhysicalClearance = double(Scene.Leader->Body->GetScaledSphereRadius())
+        + double(Scene.School->GetFishCollisionRadius());
+    const double RequiredSpacing = FMath::Max3(SafeSpacing, Gap, PhysicalClearance);
+    TArray<FVector> PreviousSlots;
+
+    // 全人数覆盖保证格点缓存足够大；奇数尾部锚点也不得占据首领的位置。
+    for (int32 Count = 0; Count <= 512; ++Count)
+    {
+        Scene.School->SetEnemyTestFollowers(Count, Scene.Leader->GetActorLocation());
+        Scene.School->SetFormation(EFishFormation::Defense);
+        const TArray<FVector>& Slots = Scene.School->GetFormationLocalSlots();
+        TestEqual(FString::Printf(TEXT("Defense has exactly %d follower slots"), Count), Slots.Num(), Count);
+        TestEqual(TEXT("Rebuilding defense does not remove followers"), Scene.School->GetFollowerCount(), Count);
+        if (Slots.Num() != Count) { return false; }
+
+        FVector Sum = FVector::ZeroVector;
+        FBox Bounds(EForceInit::ForceInit);
+        TSet<FIntVector> Occupied;
+        bool bFiniteAndSafe = true;
+        bool bUnique = true;
+        for (const FVector& Slot : Slots)
+        {
+            bFiniteAndSafe &= !Slot.ContainsNaN() && Slot.Size() + Tolerance >= RequiredSpacing;
+            Sum += Slot;
+            Bounds += Slot;
+            const FIntVector Key(
+                FMath::RoundToInt(Slot.X / RequiredSpacing),
+                FMath::RoundToInt(Slot.Y / RequiredSpacing),
+                FMath::RoundToInt(Slot.Z / RequiredSpacing));
+            bUnique &= !Occupied.Contains(Key);
+            Occupied.Add(Key);
+        }
+        TestTrue(FString::Printf(TEXT("%d slots leave the leader and collider clearance empty"), Count), bFiniteAndSafe);
+        TestTrue(FString::Printf(TEXT("%d slots have no duplicate positions"), Count), bUnique);
+        if (Count >= 2)
+        {
+            TestTrue(FString::Printf(TEXT("%d-slot centroid is the leader origin"), Count),
+                (Sum / double(Count)).IsNearlyZero(Tolerance));
+            TestTrue(FString::Printf(TEXT("%d-slot bounding-box center is the leader origin"), Count),
+                Bounds.GetCenter().IsNearlyZero(Tolerance));
+        }
+        else if (Count == 1)
+        {
+            TestTrue(TEXT("One follower uses a safe rear slot instead of overlapping the leader"),
+                Slots[0].X < 0. && FMath::Abs(Slots[0].Y) <= Tolerance && FMath::Abs(Slots[0].Z) <= Tolerance);
+        }
+
+        bool bStablePrefix = true;
+        const int32 StableCount = FMath::Max(0, FMath::Min(PreviousSlots.Num(), Slots.Num()) - 3);
+        for (int32 Index = 0; Index < StableCount; ++Index)
+        {
+            bStablePrefix &= Slots[Index].Equals(PreviousSlots[Index], Tolerance);
+        }
+        TestTrue(FString::Printf(TEXT("Recruiting to %d keeps all but the last three existing slots"), Count), bStablePrefix);
+        PreviousSlots = Slots;
+
+        const bool bCheckPairs = Count <= 16 || Count == 27 || Count == 48 || Count == 64
+            || Count == 125 || Count == 256 || Count == 511 || Count == 512;
+        if (bCheckPairs)
+        {
+            bool bSeparated = true;
+            for (int32 A = 0; A < Slots.Num(); ++A)
+            {
+                for (int32 B = A + 1; B < Slots.Num(); ++B)
+                {
+                    bSeparated &= FVector::Distance(Slots[A], Slots[B]) + Tolerance >= RequiredSpacing;
+                }
+            }
+            TestTrue(FString::Printf(TEXT("%d-slot formation preserves fish-to-fish safe spacing"), Count), bSeparated);
+        }
+        TestTrue(TEXT("Defense retains its configured predation protection"),
+            FMath::IsNearlyEqual(Scene.School->GetPredationLossMultiplier(),
+                Count > 0 ? Scene.School->DefensePredationLossMultiplier : 1.f));
+        TestTrue(TEXT("Defense retains its configured scatter protection"),
+            FMath::IsNearlyEqual(Scene.School->GetScatterMultiplier(),
+                Count > 0 ? Scene.School->DefenseScatterMultiplier : 1.f));
+    }
+
+    // 减员也不重新分配整个队伍，只允许末尾的奇偶过渡锚点变动。
+    for (int32 Count = 511; Count >= 0; --Count)
+    {
+        Scene.School->SetEnemyTestFollowers(Count, Scene.Leader->GetActorLocation());
+        Scene.School->SetFormation(EFishFormation::Defense);
+        const TArray<FVector>& Slots = Scene.School->GetFormationLocalSlots();
+        bool bStablePrefix = Slots.Num() == Count;
+        const int32 StableCount = FMath::Max(0, FMath::Min(PreviousSlots.Num(), Slots.Num()) - 3);
+        for (int32 Index = 0; Index < StableCount; ++Index)
+        {
+            bStablePrefix &= Slots[Index].Equals(PreviousSlots[Index], Tolerance);
+        }
+        TestTrue(FString::Printf(TEXT("Losing down to %d keeps the stable formation prefix"), Count), bStablePrefix);
+        PreviousSlots = Slots;
+    }
+
+    // 放大首领时也要为其真实碰撞体留空，不能只按小鱼尺寸决定防御间距。
+    {
+        FEnemyWorld LargeLeaderScene;
+        LargeLeaderScene.Leader->Body->SetSphereRadius(260.f, false);
+        LargeLeaderScene.School->SetEnemyTestFollowers(16, LargeLeaderScene.Leader->GetActorLocation());
+        LargeLeaderScene.School->SetFormation(EFishFormation::Defense);
+        const double LargeClearance = double(LargeLeaderScene.Leader->Body->GetScaledSphereRadius())
+            + double(LargeLeaderScene.School->GetFishCollisionRadius());
+        bool bLeaderHasRoom = true;
+        for (const FVector& Slot : LargeLeaderScene.School->GetFormationLocalSlots())
+        {
+            bLeaderHasRoom &= Slot.Size() + Tolerance >= LargeClearance;
+        }
+        TestTrue(TEXT("A larger leader retains collider clearance inside defense"), bLeaderHasRoom);
+    }
+
+    // 正常水域中实际游动归位，检查首领居中而不只是目标点数学上对称。
+    {
+        FEnemyWorld MovingScene;
+        MovingScene.School->bDrawFollowState = false;
+        MovingScene.School->bDrawFormationTrail = false;
+        MovingScene.School->SetEnemyTestFollowers(16, MovingScene.Leader->GetActorLocation());
+        MovingScene.School->SetFormation(EFishFormation::Defense);
+        for (int32 Frame = 0; Frame < 900; ++Frame)
+        {
+            MovingScene.Leader->Tick(1.f / 60.f);
+            MovingScene.School->Tick(1.f / 60.f);
+        }
+        FVector Center = FVector::ZeroVector;
+        FBox Bounds(EForceInit::ForceInit);
+        for (const FBoid3DState& State : MovingScene.School->GetStates())
+        {
+            Center += State.Position;
+            Bounds += State.Position;
+        }
+        Center /= double(MovingScene.School->GetFollowerCount());
+        TestEqual(TEXT("All sixteen fish remain following after settling"), MovingScene.School->GetActiveFollowerCount(), 16);
+        TestTrue(TEXT("Actual swimming followers center around the moving leader"),
+            FVector::Distance(Center, MovingScene.Leader->GetActorLocation()) < RequiredSpacing * 0.3);
+        TestTrue(TEXT("Actual swimming bounds center around the moving leader"),
+            FVector::Distance(Bounds.GetCenter(), MovingScene.Leader->GetActorLocation()) < RequiredSpacing * 0.3);
+    }
+
+    // 流线体继续排在首领后方；防御的居中修复不得改变其头部间隔或保护倍率。
+    for (int32 Count : { 1, 2, 3, 16, 48, 512 })
+    {
+        Scene.School->SetEnemyTestFollowers(Count, Scene.Leader->GetActorLocation());
+        Scene.School->SetFormation(EFishFormation::Streamlined);
+        const auto& Slots = Scene.School->GetFormationLocalSlots();
+        TestEqual(TEXT("Streamlined retains all follower slots"), Slots.Num(), Count);
+        bool bBehindLeader = true;
+        for (const FVector& Slot : Slots) { bBehindLeader &= Slot.X <= -Gap + Tolerance; }
+        TestTrue(FString::Printf(TEXT("%d streamlined slots remain behind the leader gap"), Count), bBehindLeader);
+        TestTrue(TEXT("Streamlined does not gain defense predation protection"),
+            FMath::IsNearlyEqual(Scene.School->GetPredationLossMultiplier(), 1.f));
+        TestTrue(TEXT("Streamlined does not gain defense scatter protection"),
+            FMath::IsNearlyEqual(Scene.School->GetScatterMultiplier(), 1.f));
     }
     return true;
 }

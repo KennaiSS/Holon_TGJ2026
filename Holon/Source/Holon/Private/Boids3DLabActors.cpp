@@ -150,6 +150,34 @@ namespace
         static const TArray<FIntVector> TeardropCells = MakeFormationCells(false);
         return TeardropCells;
     }
+
+    // [核心防御布局] 镜像格点成对扩展，避开首领和奇数队伍使用的三角空位。
+    const TArray<FIntVector>& DefenseFormationCells()
+    {
+        static const TArray<FIntVector> Cells = []
+        {
+            TArray<FIntVector> Result;
+            const TArray<FIntVector>& Cube = FormationCells(true);
+            Result.Reserve(Cube.Num());
+            for (const FIntVector& Cell : Cube)
+            {
+                if (Cell == FIntVector::ZeroValue) { continue; }
+                // 三角锚点及其镜像始终保留，避免与成对格点重复。
+                const bool bTriangleCell = Cell.Z == 0
+                    && ((FMath::Abs(Cell.X) == 1 && Cell.Y == 0)
+                        || (Cell.X == 0 && FMath::Abs(Cell.Y) == 1)
+                        || (Cell.X == Cell.Y && FMath::Abs(Cell.X) == 1));
+                if (bTriangleCell) { continue; }
+                // 每对仅处理一次；相反格点紧跟在后，前缀按偶数始终对称。
+                if (Cell.X < 0 || (Cell.X == 0 && Cell.Y < 0)
+                    || (Cell.X == 0 && Cell.Y == 0 && Cell.Z < 0)) { continue; }
+                Result.Add(Cell);
+                Result.Add(FIntVector(-Cell.X, -Cell.Y, -Cell.Z));
+            }
+            return Result;
+        }();
+        return Cells;
+    }
 }
 
 ABoids3DLeaderPawn::ABoids3DLeaderPawn()
@@ -1472,17 +1500,50 @@ float ABoids3DSchoolActor::GetSafeFormationSpacing() const
         FMath::Clamp(Environment.Radius, 1.f, 500.f) * 2.f + FMath::Max(0.1f, Environment.SkinWidth) * 2.f);
 }
 
-// [核心队形布局] 球形格点拉成长椭球，或按方壳填充立方体。
+// [核心队形布局] 防御围绕首领对称排列；流线体仍在首领后方形成水滴。
 void ABoids3DSchoolActor::RebuildCompactSlots()
 {
     CompactLocalSlots.Reset();
     if (CurrentFormation == EFishFormation::Line || States.IsEmpty()) { return; }
-    const bool bDefense = CurrentFormation == EFishFormation::Defense;
-    const TArray<FIntVector>& Cells = FormationCells(bDefense);
-    const int32 Count = FMath::Min(States.Num(), Cells.Num());
     const double Spacing = GetSafeFormationSpacing();
-    const double Aspect = bDefense ? 1. :
-        1. + FMath::Max(0.f, StreamExtraAspect)
+    const double Gap = FMath::Max(FormationLeaderGap, Settings.SeparationRadius * 1.4f + 20.f);
+    if (CurrentFormation == EFishFormation::Defense)
+    {
+        const TArray<FIntVector>& Cells = DefenseFormationCells();
+        const int32 Count = FMath::Min(States.Num(), Cells.Num());
+        double LeaderClearance = Gap;
+        if (IsValid(Leader) && Leader->Body)
+        {
+            LeaderClearance = Leader->Body->GetScaledSphereRadius() + GetFishCollisionRadius()
+                + 2. * FMath::Max(0.1f, Environment.SkinWidth);
+        }
+        const double DefenseSpacing = FMath::Max3(Spacing, Gap, LeaderClearance);
+        CompactLocalSlots.Reserve(Count);
+        if (Count == 1)
+        {
+            // 一条跟随鱼无法包围首领，先安全地护在后方，不占首领中心。
+            CompactLocalSlots.Add(FVector(-DefenseSpacing, 0., 0.));
+            return;
+        }
+        const int32 PairedCount = (Count % 2 == 0) ? Count : Count - 3;
+        for (int32 Index = 0; Index < PairedCount; ++Index)
+        {
+            const FIntVector& Cell = Cells[Index];
+            CompactLocalSlots.Add(FVector(Cell.X, Cell.Y, Cell.Z) * DefenseSpacing);
+        }
+        if (Count % 2 != 0)
+        {
+            // 三个非零点的和为零：奇数队伍同样居中，只调整末尾三条鱼。
+            CompactLocalSlots.Add(FVector(DefenseSpacing, 0., 0.));
+            CompactLocalSlots.Add(FVector(0., DefenseSpacing, 0.));
+            CompactLocalSlots.Add(FVector(-DefenseSpacing, -DefenseSpacing, 0.));
+        }
+        return;
+    }
+
+    const TArray<FIntVector>& Cells = FormationCells(false);
+    const int32 Count = FMath::Min(States.Num(), Cells.Num());
+    const double Aspect = 1. + FMath::Max(0.f, StreamExtraAspect)
         / (1. + double(Count) / FMath::Max(1.f, StreamRoundnessFishScale));
     double FrontX = -BIG_NUMBER;
     CompactLocalSlots.Reserve(Count);
@@ -1493,7 +1554,6 @@ void ABoids3DSchoolActor::RebuildCompactSlots()
         CompactLocalSlots.Add(Offset);
         FrontX = FMath::Max(FrontX, Offset.X);
     }
-    const double Gap = FMath::Max(FormationLeaderGap, Settings.SeparationRadius * 1.4f + 20.f);
     for (FVector& Slot : CompactLocalSlots)
     {
         Slot.X -= FrontX + Gap;

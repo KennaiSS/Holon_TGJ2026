@@ -253,7 +253,7 @@ void ABoids3DLeaderPawn::Tick(float DeltaSeconds)
     const float SprintTargetGain = FMath::Max(0.f, TargetSpeed - FMath::Max(0.f, CruiseSpeed));
     if (TargetSpeed > EffectiveCruiseSpeed && SprintTargetGain > KINDA_SMALL_NUMBER)
     {
-        constexpr float SprintBuildUpSeconds = 4.f;
+        constexpr float SprintBuildUpSeconds = 2.f;
         const float SprintAcceleration = FMath::Max(0.25f, SprintTargetGain / SprintBuildUpSeconds);
         MaxSpeedChange = FMath::Min(MaxSpeedChange, SprintAcceleration * Step);
     }

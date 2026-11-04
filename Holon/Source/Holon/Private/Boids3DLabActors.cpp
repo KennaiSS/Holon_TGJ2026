@@ -43,7 +43,7 @@ namespace
         int64 SortKey = 0;
     };
 
-    // [DEBUG] 返回 HUD 显示的队形名称。
+    /* [DEBUG] 随测试面板一起停用；返回 HUD 显示的队形名称。
     const TCHAR* FormationLabel(EFishFormation Formation)
     {
         switch (Formation)
@@ -56,6 +56,8 @@ namespace
             return TEXT("Line");
         }
     }
+
+    */
 
     // [核心水滴轮廓] 返回刚好容纳这个格点所需的最小水滴半径。
     // 局部 +X 是圆头，-X 是尖尾；截面满足：
@@ -202,18 +204,24 @@ ABoids3DLeaderPawn::ABoids3DLeaderPawn()
 
 }
 
+// 记录关卡初始位置和朝向，并使用蓝图中的相机组件。
 void ABoids3DLeaderPawn::BeginPlay()
 {
+    if (!bInitialized)
+    {
+        InitialLocation = GetActorLocation();
+        InitialYaw = GetActorRotation().Yaw;
+        bInitialized = true;
+    }
     Super::BeginPlay();
-    InitialLocation = GetActorLocation();
-    bInitialized = true;
     OrthoBoom = FindComponentByClass<USpringArmComponent>();
     OrthoCamera = FindComponentByClass<UCameraComponent>();
 
     if (IsValid(OrthoBoom))
     {
         const FRotator ViewRotation = OrthoBoom->GetComponentRotation();
-        OrthoBoom->SetUsingAbsoluteRotation(true);
+        // 切换绝对旋转时同步刷新组件变换，再恢复关卡中的镜头角度。
+        OrthoBoom->SetAbsolute(OrthoBoom->IsUsingAbsoluteLocation(), true, OrthoBoom->IsUsingAbsoluteScale());
         OrthoBoom->SetWorldRotation(ViewRotation);
         OrthoBoom->bUsePawnControlRotation = false;
         OrthoBoom->bInheritPitch = false;
@@ -240,18 +248,25 @@ void ABoids3DLeaderPawn::SetSteeringInput(const FVector& Direction, double Climb
     PitchInput = FMath::IsFinite(ClimbInput) ? FMath::Clamp(ClimbInput, -1., 1.) : 0.;
 }
 
+// 恢复关卡初始位置和水平朝向，同时清除转向与队形加速状态。
 void ABoids3DLeaderPawn::ResetLeader()
 {
     ClearEnemyEffects();
-    if (!bInitialized) { InitialLocation = GetActorLocation(); bInitialized = true; }
+    if (!bInitialized)
+    {
+        InitialLocation = GetActorLocation();
+        InitialYaw = GetActorRotation().Yaw;
+        bInitialized = true;
+    }
     SetActorLocation(InitialLocation);
-    SetActorRotation(FRotator::ZeroRotator);
-    DesiredDirection = FVector::ForwardVector;
+    const FRotator InitialHeading(0., InitialYaw, 0.);
+    SetActorRotation(InitialHeading);
+    DesiredDirection = InitialHeading.Vector();
     PitchInput = 0.;
     RequestedFormationSpeedMultiplier = 1.f;
     RequestedFormationAccelerationMultiplier = 1.f;
     EffectiveCruiseSpeed = FMath::Max(0.f, CruiseSpeed);
-    ActualVelocity = FVector(EffectiveCruiseSpeed, 0., 0.);
+    ActualVelocity = DesiredDirection * EffectiveCruiseSpeed;
     TravelledDistance = AccumulatedTurn = 0.;
 }
 
@@ -1000,9 +1015,11 @@ void ABoids3DPlayerController::ToggleLeader()
     if (auto* School = FindSchool()) { School->Settings.bLeaderAttraction = !School->Settings.bLeaderAttraction; }
 }
 
+// [DEBUG] 测试数字面板和十字标记已注释，正式游玩不绘制。
 void ABoids3DHUD::DrawHUD()
 {
     Super::DrawHUD();
+    /* [DEBUG] 测试面板：需要时恢复此段绘制代码。
     if (!Canvas || !GEngine) { return; }
     ABoids3DSchoolActor* School = nullptr;
     for (TActorIterator<ABoids3DSchoolActor> It(GetWorld()); It; ++It) { School = *It; break; }
@@ -1031,6 +1048,7 @@ void ABoids3DHUD::DrawHUD()
         DrawLine(Anchor.X - 8.f, Anchor.Y, Anchor.X + 8.f, Anchor.Y, FLinearColor(1.f, 0.8f, 0.3f), 1.f);
         DrawLine(Anchor.X, Anchor.Y - 8.f, Anchor.X, Anchor.Y + 8.f, FLinearColor(1.f, 0.8f, 0.3f), 1.f);
     }
+    */
 }
 
 // TEST2 独立规则，不修改 TEST1 的默认类。

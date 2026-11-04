@@ -146,4 +146,133 @@ bool FLeaderMovementTest::RunTest(const FString& Parameters)
     return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FLeaderInitialHeadingTest, "Holon.Leader3D.InitialHeadingAndReset",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+// 验证关卡摆放朝向同时决定鱼头、速度及重置后的目标，且不会带着固定相机旋转。
+bool FLeaderInitialHeadingTest::RunTest(const FString& Parameters)
+{
+    const double InitialYaws[] = { 90., -90., 179., -179. };
+    const float Step = 1.f / 60.f;
+    const auto AddCamera = [](ABoids3DLeaderPawn* Leader)
+    {
+        auto* Boom = NewObject<USpringArmComponent>(Leader);
+        Boom->SetupAttachment(Leader->GetRootComponent());
+        Boom->SetRelativeRotation(FRotator(-55., 12., 0.));
+        Leader->AddInstanceComponent(Boom);
+        Boom->RegisterComponent();
+        auto* Camera = NewObject<UCameraComponent>(Leader);
+        Camera->SetupAttachment(Boom, USpringArmComponent::SocketName);
+        Camera->SetProjectionMode(ECameraProjectionMode::Orthographic);
+        Leader->AddInstanceComponent(Camera);
+        Camera->RegisterComponent();
+        return Camera;
+    };
+
+    for (const double InitialYaw : InitialYaws)
+    {
+        const FString Case = FString::Printf(TEXT("Initial yaw %.0f"), InitialYaw);
+        const auto Check = [this, &Case](const TCHAR* Description, bool bResult)
+        {
+            return TestTrue(FString::Printf(TEXT("%s: %s"), *Case, Description), bResult);
+        };
+        UWorld* World = UWorld::CreateWorld(EWorldType::Game, false);
+        if (!TestNotNull(Case + TEXT(" test world"), World)) { return false; }
+        FActorSpawnParameters Spawn;
+        Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+        const FVector Start(125., -240., 600.);
+        const FRotator LevelRotation(0., InitialYaw, 0.);
+        const FVector Direction = LevelRotation.Vector();
+        auto* Leader = World->SpawnActor<ABoids3DLeaderPawn>(Start, FRotator(22., InitialYaw, -13.), Spawn);
+        if (!TestNotNull(Case + TEXT(" leader"), Leader))
+        {
+            World->DestroyWorld(false);
+            return false;
+        }
+        auto* Camera = AddCamera(Leader);
+        auto* Boom = CastChecked<USpringArmComponent>(Camera->GetAttachParent());
+        const FRotator CameraRotation = Camera->GetComponentRotation();
+        const FVector ExpectedVelocity = Direction * Leader->CruiseSpeed;
+        Leader->DispatchBeginPlay();
+        // 原生 Actor::Tick 不会运行组件 Tick；显式更新 SpringArm，验证实际镜头 socket 而非旧缓存。
+        Boom->TickComponent(Step, LEVELTICK_All, nullptr);
+
+        Check(TEXT("BeginPlay preserves placed horizontal heading"), Leader->GetActorRotation().Equals(LevelRotation, 0.001));
+        Check(TEXT("BeginPlay preserves placed position"), Leader->GetActorLocation().Equals(Start, 0.001));
+        Check(TEXT("Initial velocity matches the fish heading"), Leader->GetVelocity().Equals(ExpectedVelocity, 0.001));
+        Check(TEXT("Leveling initial pitch and roll preserves camera world angle"),
+            Camera->GetComponentRotation().Equals(CameraRotation, 0.01));
+        Leader->Tick(Step);
+        Boom->TickComponent(Step, LEVELTICK_All, nullptr);
+        Check(TEXT("First frame travels along the placed heading"),
+            Leader->GetActorLocation().Equals(Start + ExpectedVelocity * Step, 0.001));
+        Check(TEXT("First frame does not turn toward world positive X"),
+            Leader->GetActorRotation().Equals(LevelRotation, 0.001));
+
+        Leader->SetSteeringInput(FRotator(0., InitialYaw + 45., 0.).Vector(), 1.);
+        for (int32 Index = 0; Index < 20; ++Index)
+        {
+            Leader->Tick(Step);
+            Boom->TickComponent(Step, LEVELTICK_All, nullptr);
+        }
+        Check(TEXT("Steering changes heading before reset"),
+            FMath::Abs(FMath::FindDeltaAngleDegrees(Leader->GetActorRotation().Yaw, InitialYaw)) > 10.);
+        Check(TEXT("Camera stays at its original world angle during steering"),
+            Camera->GetComponentRotation().Equals(CameraRotation, 0.01));
+        Leader->ResetLeader();
+        Boom->TickComponent(Step, LEVELTICK_All, nullptr);
+        Check(TEXT("Reset restores original position"), Leader->GetActorLocation().Equals(Start, 0.001));
+        Check(TEXT("Reset restores original horizontal orientation"), Leader->GetActorRotation().Equals(LevelRotation, 0.001));
+        Check(TEXT("Reset restores a velocity along that orientation"), Leader->GetVelocity().Equals(ExpectedVelocity, 0.001));
+        Check(TEXT("Reset clears the former climb input"), FMath::IsNearlyZero(Leader->GetPitchInput()));
+        Check(TEXT("Reset preserves the camera world angle"), Camera->GetComponentRotation().Equals(CameraRotation, 0.01));
+        Leader->Tick(Step);
+        Boom->TickComponent(Step, LEVELTICK_All, nullptr);
+        Check(TEXT("Reset also restores the desired steering direction"),
+            Leader->GetActorRotation().Equals(LevelRotation, 0.001)
+            && Leader->GetActorLocation().Equals(Start + ExpectedVelocity * Step, 0.001));
+
+        // 重置接口也可能在 BeginPlay 前调用：首次捕获后，后续重置及 BeginPlay 都不能重新记录临时姿态。
+        const FVector EarlyStart(1000., -900., 650.);
+        auto* EarlyLeader = World->SpawnActor<ABoids3DLeaderPawn>(EarlyStart, FRotator(-17., InitialYaw, 9.), Spawn);
+        if (!TestNotNull(Case + TEXT(" pre-BeginPlay leader"), EarlyLeader))
+        {
+            World->DestroyWorld(false);
+            return false;
+        }
+        auto* EarlyCamera = AddCamera(EarlyLeader);
+        auto* EarlyBoom = CastChecked<USpringArmComponent>(EarlyCamera->GetAttachParent());
+        EarlyLeader->ResetLeader();
+        const FVector EarlyVelocity = Direction * EarlyLeader->CruiseSpeed;
+        Check(TEXT("Reset before BeginPlay captures and levels the placed orientation"),
+            EarlyLeader->GetActorRotation().Equals(LevelRotation, 0.001)
+            && EarlyLeader->GetVelocity().Equals(EarlyVelocity, 0.001));
+        EarlyLeader->SetActorLocation(EarlyStart + FVector(400., 400., 10.));
+        EarlyLeader->SetActorRotation(FRotator(9., InitialYaw + 80., 0.));
+        EarlyLeader->ResetLeader();
+        Check(TEXT("Repeated early reset does not capture a new pose"),
+            EarlyLeader->GetActorLocation().Equals(EarlyStart, 0.001)
+            && EarlyLeader->GetActorRotation().Equals(LevelRotation, 0.001));
+        EarlyLeader->SetActorLocation(EarlyStart + FVector(-300., 250., 15.));
+        EarlyLeader->SetActorRotation(FRotator(-11., InitialYaw - 70., 5.));
+        EarlyBoom->TickComponent(Step, LEVELTICK_All, nullptr);
+        const FRotator EarlyCameraRotation = EarlyCamera->GetComponentRotation();
+        EarlyLeader->DispatchBeginPlay();
+        EarlyBoom->TickComponent(Step, LEVELTICK_All, nullptr);
+        Check(TEXT("BeginPlay does not replace a previously captured position or heading"),
+            EarlyLeader->GetActorLocation().Equals(EarlyStart, 0.001)
+            && EarlyLeader->GetActorRotation().Equals(LevelRotation, 0.001)
+            && EarlyLeader->GetVelocity().Equals(EarlyVelocity, 0.001));
+        Check(TEXT("BeginPlay after early reset still preserves camera world angle"),
+            EarlyCamera->GetComponentRotation().Equals(EarlyCameraRotation, 0.01));
+        EarlyLeader->Tick(Step);
+        EarlyBoom->TickComponent(Step, LEVELTICK_All, nullptr);
+        Check(TEXT("Previously captured heading remains the first steering target"),
+            EarlyLeader->GetActorRotation().Equals(LevelRotation, 0.001)
+            && EarlyLeader->GetActorLocation().Equals(EarlyStart + EarlyVelocity * Step, 0.001));
+        World->DestroyWorld(false);
+    }
+    return true;
+}
+
 #endif

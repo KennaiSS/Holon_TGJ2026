@@ -97,6 +97,8 @@ public:
 private:
     friend class AFishEnemyTestArea;
     FVector InitialLocation = FVector::ZeroVector;
+    // 保存关卡中摆放的水平朝向，开局和重置时保持一致。
+    double InitialYaw = 0.;
     FVector ActualVelocity = FVector::ZeroVector;
     TMap<TWeakObjectPtr<AActor>, TPair<FVector, double>> EnemyAccelerations;
     FVector EnemyVelocity = FVector::ZeroVector;

@@ -246,8 +246,17 @@ void ABoids3DLeaderPawn::Tick(float DeltaSeconds)
     const FVector Before = GetActorLocation();
     // 基础 CruiseSpeed 保持不变；运行时速度有限加速、平滑回到默认速度。
     const float TargetSpeed = FMath::Max(0.f, CruiseSpeed) * RequestedFormationSpeedMultiplier;
-    const float MaxSpeedChange = FMath::Max(1.f, CruiseAcceleration)
+    float MaxSpeedChange = FMath::Max(1.f, CruiseAcceleration)
         * RequestedFormationAccelerationMultiplier * Step;
+    // [SPRINT] Spend about four seconds building the existing formation bonus.
+    // Limit acceleration only: retain the original braking and speed ceiling.
+    const float SprintTargetGain = FMath::Max(0.f, TargetSpeed - FMath::Max(0.f, CruiseSpeed));
+    if (TargetSpeed > EffectiveCruiseSpeed && SprintTargetGain > KINDA_SMALL_NUMBER)
+    {
+        constexpr float SprintBuildUpSeconds = 4.f;
+        const float SprintAcceleration = FMath::Max(0.25f, SprintTargetGain / SprintBuildUpSeconds);
+        MaxSpeedChange = FMath::Min(MaxSpeedChange, SprintAcceleration * Step);
+    }
     EffectiveCruiseSpeed += FMath::Clamp(
         TargetSpeed - EffectiveCruiseSpeed, -MaxSpeedChange, MaxSpeedChange);
     FVector EnemyAcceleration = FVector::ZeroVector;

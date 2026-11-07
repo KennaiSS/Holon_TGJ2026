@@ -919,6 +919,7 @@ void ABoids3DSchoolActor::UpdateSmokeTest()
 void ABoids3DPlayerController::BeginPlay()
 {
     Super::BeginPlay();
+    if (GEngine) { GEngine->Exec(GetWorld(), TEXT("DisableAllScreenMessages")); }
     bShowMouseCursor = true;
     FInputModeGameAndUI Mode;
     Mode.SetHideCursorDuringCapture(false);

@@ -22,6 +22,7 @@
 #include "InputCoreTypes.h"
 #include "Kismet/KismetMaterialLibrary.h"
 #include "Materials/MaterialParameterCollection.h"
+#include "Materials/MaterialInterface.h"
 #include "Misc/App.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
@@ -239,10 +240,15 @@ ABoids3DLeaderPawn::ABoids3DLeaderPawn()
     VisualMesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("LeaderCone3D"));
     VisualMesh->SetupAttachment(Body);
     VisualMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-    VisualMesh->SetRelativeRotation(FRotator(-90.f, 0.f, 0.f));
-    VisualMesh->SetRelativeScale3D(FVector(0.38, 0.38, 0.90));
-    static ConstructorHelpers::FObjectFinder<UStaticMesh> Cone(TEXT("/Engine/BasicShapes/Cone.Cone"));
-    if (Cone.Succeeded()) { VisualMesh->SetStaticMesh(Cone.Object); }
+    // [全局模型默认值] 新放置的首领直接使用鲫鱼及现有 WPO 游动材质。
+    VisualMesh->SetRelativeLocation(FVector(10., 0., 0.));
+    VisualMesh->SetRelativeRotation(FRotator(0.f, -90.f, 0.f));
+    VisualMesh->SetRelativeScale3D(FVector(0.25));
+    VisualMesh->SetLightingChannels(true, true, false);
+    static ConstructorHelpers::FObjectFinder<UStaticMesh> Fish(TEXT("/Game/Art/Characters/Fish/Crucian/Meshes/SM_FishCrucian.SM_FishCrucian"));
+    static ConstructorHelpers::FObjectFinder<UMaterialInterface> SwimMaterial(TEXT("/Game/Art/Characters/Fish/Crucian/Materials/M_fish_Inst.M_fish_Inst"));
+    if (Fish.Succeeded()) { VisualMesh->SetStaticMesh(Fish.Object); }
+    if (SwimMaterial.Succeeded()) { VisualMesh->SetMaterial(0, SwimMaterial.Object); }
 
 
 
@@ -401,8 +407,16 @@ ABoids3DSchoolActor::ABoids3DSchoolActor()
     FishInstances->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     FishInstances->SetCanEverAffectNavigation(false);
     FishInstances->SetCastShadow(true);
-    static ConstructorHelpers::FObjectFinder<UStaticMesh> Cone(TEXT("/Engine/BasicShapes/Cone.Cone"));
-    if (Cone.Succeeded()) { FishInstances->SetStaticMesh(Cone.Object); }
+    // [全局模型默认值] 已加入队伍的小鱼共享网格和游动材质，仍由 ISM 批量显示。
+    FishInstances->SetLightingChannels(true, true, false);
+    static ConstructorHelpers::FObjectFinder<UStaticMesh> Fish(TEXT("/Game/Art/Characters/Fish/Crucian/Meshes/SM_FishCrucian.SM_FishCrucian"));
+    static ConstructorHelpers::FObjectFinder<UMaterialInterface> SwimMaterial(TEXT("/Game/Art/Characters/Fish/Crucian/Materials/M_fish_Inst.M_fish_Inst"));
+    if (Fish.Succeeded()) { FishInstances->SetStaticMesh(Fish.Object); }
+    if (SwimMaterial.Succeeded())
+    {
+        FollowerMaterial = SwimMaterial.Object;
+        FishInstances->SetMaterial(0, SwimMaterial.Object);
+    }
 }
 
 // [编辑器预览] 放置或调整参数时显示真实高度分布，便于布置障碍。
@@ -707,6 +721,15 @@ void ABoids3DSchoolActor::SimulateStep(double Step)
     SimulatedSeconds += Step;
 }
 
+// [模型显示] 将美术模型的局部设置合成世界变换，不修改鱼的算法位置或碰撞半径。
+FTransform ABoids3DSchoolActor::MakeFollowerMeshTransform(const FVector& Position, const FQuat& Facing) const
+{
+    return FTransform(
+        Facing * FollowerMeshRotation.Quaternion(),
+        Position + Facing.RotateVector(FollowerMeshOffset),
+        FollowerMeshScale);
+}
+
 // 将真实 XYZ 状态写入网格，沿速度方向平滑俯仰；停止时保留原朝向。
 void ABoids3DSchoolActor::UpdateInstances(float DeltaSeconds)
 {
@@ -715,12 +738,11 @@ void ABoids3DSchoolActor::UpdateInstances(float DeltaSeconds)
     }
     TArray<FTransform> Transforms;
     Transforms.Reserve(States.Num());
-    const FQuat ConeCorrection = FRotator(-90.f, 0.f, 0.f).Quaternion();
     for (int32 Index = 0; Index < States.Num(); ++Index)
     {
         const FQuat Target = FishBoids3D::FacingRotation(States[Index].Forward, VisualRotations[Index]);
         VisualRotations[Index] = FQuat::Slerp(VisualRotations[Index], Target, FMath::Clamp(DeltaSeconds * 10.f, 0.f, 1.f)).GetNormalized();
-        Transforms.Emplace(VisualRotations[Index] * ConeCorrection, States[Index].Position, FVector(0.25, 0.25, 0.62));
+        Transforms.Add(MakeFollowerMeshTransform(States[Index].Position, VisualRotations[Index]));
     }
     FishInstances->BatchUpdateInstancesTransforms(0, Transforms, true, true, true);
 }
@@ -1217,16 +1239,10 @@ bool ABoids3DSchoolActor::AddFishToSchool(
 
     State.Velocity = State.Forward * Speed;
 
-    // 使用与现有鱼群相同的模型朝向修正和缩放。
+    // [模型显示] 新加入的小鱼立即使用与现有成员相同的模型朝向和尺寸。
     const FQuat Rotation =
         FishBoids3D::FacingRotation(State.Forward, FQuat::Identity);
-    const FQuat MeshCorrection =
-        FRotator(-90.f, 0.f, 0.f).Quaternion();
-
-    const FTransform Transform(
-        Rotation * MeshCorrection,
-        State.Position,
-        FVector(0.25, 0.25, 0.62));
+    const FTransform Transform = MakeFollowerMeshTransform(State.Position, Rotation);
 
     const int32 InstanceIndex =
         FishInstances->AddInstance(Transform, true);

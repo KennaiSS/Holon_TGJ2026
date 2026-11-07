@@ -266,11 +266,27 @@ void AFishEnemyActor::StepEnemy(float Step)
     }
     if (Phase == EFishEnemyPhase::Cooldown)
     {
+        bool bReadyToAttackAgain = true;
         if (Kind != EFishEnemyKind::Suction)
         {
-            MoveEnemy(FMath::VInterpConstantTo(GetActorLocation(), HomeTransform.GetLocation(), Step, 500.f));
+            const FVector Home = HomeTransform.GetLocation();
+            const FVector ReturnDirection = (Home - GetActorLocation()).GetSafeNormal();
+            MoveEnemy(FMath::VInterpConstantTo(GetActorLocation(), Home, Step, 500.f));
+            if (Kind == EFishEnemyKind::Small)
+            {
+                // [攻击收尾] 教学可能把伏击鱼带离出生点；冷却到时也必须先归位，不能在鱼群中连环出击。
+                bReadyToAttackAgain = GetActorLocation().Equals(Home, 1.);
+                if (!ReturnDirection.IsNearlyZero())
+                {
+                    SetActorRotation(FMath::RInterpConstantTo(GetActorRotation(), ReturnDirection.Rotation(), Step, 360.f));
+                }
+            }
         }
-        if (PhaseElapsed >= FMath::Max(0.1f, CooldownTime)) { Phase = EFishEnemyPhase::Idle; PhaseElapsed = 0.f; }
+        if (bReadyToAttackAgain && PhaseElapsed >= FMath::Max(0.1f, CooldownTime))
+        {
+            Phase = EFishEnemyPhase::Idle;
+            PhaseElapsed = 0.f;
+        }
         return;
     }
     if (Kind == EFishEnemyKind::Suction)

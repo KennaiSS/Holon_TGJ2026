@@ -312,6 +312,14 @@ public:
     FBoids3DEnvironmentSettings Environment;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Boids3D")
     TObjectPtr<UMaterialInterface> FollowerMaterial;
+    // [模型显示] 模型相对于游动方向的朝向、偏移和缩放；不参与 Boids 或碰撞计算。
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Boids3D|Visual")
+    FRotator FollowerMeshRotation = FRotator(0.f, -90.f, 0.f);
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Boids3D|Visual")
+    FVector FollowerMeshOffset = FVector(6., 0., 0.);
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Boids3D|Visual",
+        meta = (ClampMin = "0.001"))
+    FVector FollowerMeshScale = FVector(0.15, 0.15, 0.15);
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Debug")
     bool bDrawCollision = false;
     // [DEBUG] 只画前三条鱼的方向表，避免全部 48 条同时画线影响观察与性能。
@@ -337,6 +345,8 @@ private:
     void SimulateStep(double Step);
     // 将真正的 XYZ 状态和俯仰朝向批量写入网格。
     void UpdateInstances(float DeltaSeconds);
+    // [模型显示] 新成员和每帧显示共用同一个变换，避免招募瞬间出现错误朝向或尺寸。
+    FTransform MakeFollowerMeshTransform(const FVector& Position, const FQuat& Facing) const;
     // [DEBUG] 绘制检测球、选中方向、球面候选方向和水域盒。
     void DrawDebug() const;
     // [DEBUG] 运行时截图与回归检查，只在专用命令行开关下执行。

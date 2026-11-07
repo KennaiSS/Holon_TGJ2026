@@ -136,6 +136,38 @@ bool FFishEnemyAttackTest::RunTest(const FString& Parameters)
     return true;
 }
 
+// [回归测试] 模拟教学把伏击鱼带离出生点，确认冷却到时不会在半路再次追击。
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFishSmallEnemyReturnHomeTest, "Holon.Enemies.SmallReturnsHomeBeforeReattack",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFishSmallEnemyReturnHomeTest::RunTest(const FString& Parameters)
+{
+    FEnemyWorld Scene;
+    Scene.Leader->SetActorLocation(FVector(-3500., 0., 1000.));
+    Scene.Cluster(12, 210.f, -3880.);
+    auto* Small = Scene.Enemy<AFishSmallEnemy>();
+    const FVector Home = Small->GetActorLocation();
+    Small->SetActorLocation(FVector(-4000., 0., 1000.));
+    Small->WarningTime = 0.05f;
+    Small->AttackDuration = 0.2f;
+    Small->CooldownTime = 0.4f;
+    TestTrue(TEXT("Displaced ambusher begins its first strike"), Small->RequestAttack());
+    Scene.TickEnemy(Small, 78);
+    TestEqual(TEXT("Cooldown expiry cannot start a second strike before returning"), Small->AttackCount, 1);
+    TestEqual(TEXT("The displaced ambusher is still returning home"), Small->Phase, EFishEnemyPhase::Cooldown);
+    TestFalse(TEXT("The player moving ahead cannot request a new strike during return"), Small->RequestAttack());
+    Scene.Cluster(12, 210.f, 15000.);
+    for (int32 Frame = 0; Frame < 600; ++Frame)
+    {
+        Scene.Leader->SetActorLocation(FVector(5000. + Frame * 350. / 60., 0., 1000.));
+        Small->Tick(1.f / 60.f);
+    }
+    TestTrue(TEXT("The return destination stays at the original ambush point"), Small->GetActorLocation().Equals(Home, 1.));
+    TestEqual(TEXT("The enemy rests after returning instead of drifting with the school"), Small->Phase, EFishEnemyPhase::Idle);
+    TestEqual(TEXT("Moving the player does not cause another off-home attack"), Small->AttackCount, 1);
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFishEnemyFrameRateTest, "Holon.Enemies.FrameRates",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

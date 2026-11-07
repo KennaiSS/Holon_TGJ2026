@@ -134,12 +134,13 @@ void AFishEnemyActor::BeginPlay()
 bool AFishEnemyActor::IsAllowed() const
 {
     return bAttacksEnabled && IsValid(School) && IsValid(School->Leader)
+        && !School->Leader->IsDead()
         && (!IsValid(TestArea) || TestArea->IsTestActive());
 }
 
 bool AFishEnemyActor::FindTarget(FVector& OutTarget) const
 {
-    if (!IsValid(School) || School->GetFollowerCount() == 0) { return false; }
+    if (!IsValid(School) || !IsValid(School->Leader) || School->Leader->IsDead()) { return false; }
     const TArray<int32> Nearby = School->FindFishInSphere(GetActorLocation(), DetectionRadius);
     if (!Nearby.IsEmpty())
     {
@@ -169,10 +170,46 @@ bool AFishEnemyActor::FindTarget(FVector& OutTarget) const
     return false;
 }
 
+// [首领捕食] 沿捕食球的实际移动段进行相对运动 CCD，避免冲刺穿过独行首领却漏判。
+bool AFishEnemyActor::TryKillLeaderAlongSegment(FVector Start, FVector End, float Radius, float LeaderDeltaTime)
+{
+    if (!bCanKillLeaderThisAttack || !IsAllowed()) { return false; }
+    if (School->GetFollowerCount() > 0)
+    {
+        bCanKillLeaderThisAttack = false;
+        return false;
+    }
+    if (Kind == EFishEnemyKind::Small && bSpeedEvaded) { return false; }
+    const auto* LeaderBody = School->Leader->Body.Get();
+    if (!IsValid(LeaderBody) || Start.ContainsNaN() || End.ContainsNaN()
+        || !FMath::IsFinite(Radius) || Radius < 0.f || !FMath::IsFinite(LeaderDeltaTime)) { return false; }
+
+    const FVector LeaderCenter = LeaderBody->GetComponentLocation();
+    const FVector LeaderVelocity = School->Leader->GetVelocity();
+    if (LeaderCenter.ContainsNaN() || LeaderVelocity.ContainsNaN()) { return false; }
+    const double CombinedRadius = double(Radius) + LeaderBody->GetScaledSphereRadius();
+    const FVector RelativeStart = Start - LeaderCenter;
+    const FVector RelativeMotion = End - Start - LeaderVelocity * FMath::Max(0.f, LeaderDeltaTime);
+    const double C = RelativeStart.SizeSquared() - CombinedRadius * CombinedRadius;
+    if (C > 0.)
+    {
+        // 与 FishSchoolCombat 的成员扫掠采用同一个球体接触时间方程。
+        const double A = RelativeMotion.SizeSquared();
+        const double B = FVector::DotProduct(RelativeStart, RelativeMotion);
+        if (A < SMALL_NUMBER || B >= 0.) { return false; }
+        const double Discriminant = B * B - A * C;
+        if (Discriminant < 0.) { return false; }
+        const double ContactTime = (-B - FMath::Sqrt(Discriminant)) / A;
+        if (ContactTime < 0. || ContactTime > 1.) { return false; }
+    }
+    return School->Leader->KillByEnemy(this);
+}
+
 bool AFishEnemyActor::RequestAttack()
 {
     if (!ResolveSchool() || !IsAllowed() || Phase != EFishEnemyPhase::Idle || !FindTarget(LockedTarget)) { return false; }
     if (Kind == EFishEnemyKind::Suction && FVector::Dist(GetMouthPosition(), LockedTarget) > SuctionRadius) { return false; }
+    bCanKillLeaderThisAttack = School->GetFollowerCount() == 0;
     Phase = EFishEnemyPhase::Warning;
     PhaseElapsed = 0.f;
     ContactElapsed = -1.f;
@@ -209,6 +246,7 @@ void AFishEnemyActor::ClearForces()
 void AFishEnemyActor::FinishStrike()
 {
     ClearForces();
+    bCanKillLeaderThisAttack = false;
     Phase = EFishEnemyPhase::Cooldown;
     PhaseElapsed = 0.f;
 }
@@ -245,6 +283,8 @@ FVector AFishEnemyActor::MoveEnemy(FVector DesiredPosition)
 void AFishEnemyActor::StepEnemy(float Step)
 {
     if (!IsAllowed()) { ClearForces(); return; }
+    // [首领捕食] 本次攻击期间只要出现过成员，就始终保护首领直到下一次新攻击。
+    if (School->GetFollowerCount() > 0) { bCanKillLeaderThisAttack = false; }
     if (Phase == EFishEnemyPhase::Idle)
     {
         if (Kind == EFishEnemyKind::Suction && FindTarget(LockedTarget))
@@ -295,7 +335,15 @@ void AFishEnemyActor::StepEnemy(float Step)
         School->SetSuctionSource(this, Mouth, SuctionRadius, SuctionAcceleration);
         School->Leader->SetEnemyAcceleration(this, ABoids3DSchoolActor::CalculateSuction(School->Leader->GetActorLocation(),
             Mouth, SuctionRadius, SuctionAcceleration * School->GetScatterMultiplier()));
-        CapturedThisAttack += CaptureFish(School->FindFishInSphere(Mouth, CaptureCollider->GetScaledSphereRadius()), CaptureLimit - CapturedThisAttack);
+        const int32 Captured = CaptureFish(School->FindFishInSphere(Mouth, CaptureCollider->GetScaledSphereRadius()), CaptureLimit - CapturedThisAttack);
+        CapturedThisAttack += Captured;
+        if (Captured > 0) { bCanKillLeaderThisAttack = false; }
+        // 吸力大范围只负责拉扯；真正进入嘴部捕食球才允许吞掉独行首领。
+        if (TryKillLeaderAlongSegment(Mouth, Mouth, CaptureCollider->GetScaledSphereRadius(), Step))
+        {
+            FinishStrike();
+            return;
+        }
         if ((CapturedThisAttack >= CaptureLimit && PhaseElapsed >= 0.6f) || PhaseElapsed >= AttackDuration) { FinishStrike(); }
         return;
     }
@@ -303,20 +351,34 @@ void AFishEnemyActor::StepEnemy(float Step)
     const FVector CaptureStart = CaptureCollider->GetComponentLocation();
     const FVector End = Start + StrikeDirection * AttackSpeed * Step;
     const FVector Moved = MoveEnemy(End);
-    if (Kind == EFishEnemyKind::Small && School->GetSchoolSpeed() >= EscapeSpeedThreshold) { bSpeedEvaded = true; }
+    // [鱼群保护] 只有真正存在跟随鱼时才能获得高速免捕食；独行首领依靠走位避开命中。
+    if (Kind == EFishEnemyKind::Small && School->GetFollowerCount() > 0
+        && School->GetSchoolSpeed() >= EscapeSpeedThreshold) { bSpeedEvaded = true; }
     TArray<int32> Hits = School->FindFishAlongSegment(CaptureStart, CaptureCollider->GetComponentLocation(),
         CaptureCollider->GetScaledSphereRadius(), Step);
     Hits.RemoveAll([this](int32 Id) { return HitFish.Contains(Id); });
     if (!Hits.IsEmpty())
     {
         for (int32 Id : Hits) { HitFish.Add(Id); }
-        if (!bSpeedEvaded) { CapturedThisAttack += CaptureFish(Hits, CaptureLimit - CapturedThisAttack); }
+        if (!bSpeedEvaded)
+        {
+            const int32 Captured = CaptureFish(Hits, CaptureLimit - CapturedThisAttack);
+            CapturedThisAttack += Captured;
+            if (Captured > 0) { bCanKillLeaderThisAttack = false; }
+        }
         if (Kind == EFishEnemyKind::Small) { FinishStrike(); return; }
         if (Kind == EFishEnemyKind::Charge && ContactElapsed < 0.f)
         {
             ContactElapsed = 0.f;
             PendingImpactStart = Start;
         }
+    }
+    // 没有成员时 Hits 必然为空，因此首领命中检测独立于成员捕食与击散分支。
+    if (TryKillLeaderAlongSegment(CaptureStart, CaptureCollider->GetComponentLocation(),
+        CaptureCollider->GetScaledSphereRadius(), Step))
+    {
+        FinishStrike();
+        return;
     }
     if (Kind == EFishEnemyKind::Charge && ContactElapsed >= 0.f)
     {
@@ -391,6 +453,7 @@ void AFishEnemyActor::ResetEnemy()
     ContactElapsed = -1.f;
     TickAccumulator = 0.;
     CapturedThisAttack = AttackCount = CaptureLimit = 0;
+    bCanKillLeaderThisAttack = false;
     bSpeedEvaded = bScattered = false;
     HitFish.Reset();
     ScatteredFish.Reset();

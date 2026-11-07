@@ -66,6 +66,15 @@ public:
     // 返回当前实际巡航指令速度，包含平滑后的队形加速。
     UFUNCTION(BlueprintPure, Category = "Fish|Formation")
     float GetEffectiveCruiseSpeed() const { return EffectiveCruiseSpeed; }
+    // 敌人调用统一死亡入口；重复命中不会重复触发剧情或复活。
+    UFUNCTION(BlueprintCallable, Category = "Fish|Life")
+    bool KillByEnemy(AActor* Killer);
+    // 读取首领是否已死亡；死亡时保留 Pawn 和相机引用。
+    UFUNCTION(BlueprintPure, Category = "Fish|Life")
+    bool IsDead() const { return bIsDead; }
+    // 留给蓝图补充死亡表现，关卡切换和检查点复活由 Level Flow 处理。
+    UFUNCTION(BlueprintImplementableEvent, Category = "Fish|Life")
+    void OnLeaderDied(AActor* Killer);
     void ResetLeader();
     void SetLevelStart(const FTransform& Start);
     void SetEnemyAcceleration(AActor* Source, const FVector& Acceleration);
@@ -85,6 +94,8 @@ public:
     TObjectPtr<USpringArmComponent> OrthoBoom;
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Camera")
     TObjectPtr<UCameraComponent> OrthoCamera;
+    UPROPERTY(Transient, VisibleInstanceOnly, BlueprintReadOnly, Category = "Fish|Life")
+    bool bIsDead = false;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Swimming", meta = (ClampMin = "1"))
     float CruiseSpeed = 210.f;
     // 巡航速度每秒允许改变多少，队形可提高这个加速度。
@@ -112,6 +123,7 @@ private:
     FVector DesiredDirection = FVector::ForwardVector;
     double PitchInput = 0.;
     bool bInitialized = false;
+    bool bCollisionEnabledBeforeDeath = true;
     // [DEBUG] 路程和转角只用于验证，不决定正常移动行为。
     double TravelledDistance = 0.;
     double AccumulatedTurn = 0.;

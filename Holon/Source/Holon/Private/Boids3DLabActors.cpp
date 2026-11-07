@@ -1,6 +1,7 @@
 #include "Boids3DLabActors.h"
 #include "Boids2DMath.h"
 #include "Camera/CameraComponent.h"
+#include "Camera/PlayerCameraManager.h"
 #include "CollisionQueryParams.h"
 #include "CollisionShape.h"
 #include "Components/InputComponent.h"
@@ -17,6 +18,8 @@
 #include "GameFramework/SpringArmComponent.h"
 #include "HAL/FileManager.h"
 #include "InputCoreTypes.h"
+#include "Kismet/KismetMaterialLibrary.h"
+#include "Materials/MaterialParameterCollection.h"
 #include "Misc/App.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
@@ -29,6 +32,44 @@ DEFINE_LOG_CATEGORY_STATIC(LogFishBoids3D, Log, All);
 
 namespace
 {
+    void UpdateCameraReveal(ABoids3DLeaderPawn& Leader)
+    {
+        const auto* Player = Cast<APlayerController>(Leader.GetController());
+        if (!IsValid(Player) || !Player->IsLocalPlayerController() || !IsValid(Player->PlayerCameraManager)) { return; }
+        static TWeakObjectPtr<UMaterialParameterCollection> Parameters;
+        if (!Parameters.IsValid())
+        {
+            Parameters = LoadObject<UMaterialParameterCollection>(nullptr,
+                TEXT("/Game/Holongamemap/Material/MPC_CameraReveal.MPC_CameraReveal"));
+        }
+        if (!Parameters.IsValid()) { return; }
+
+        const FVector Camera = Player->PlayerCameraManager->GetCameraLocation();
+        const FVector ViewDirection = Player->PlayerCameraManager->GetCameraRotation().Vector();
+        const FVector Center = IsValid(Leader.VisualMesh) ? Leader.VisualMesh->Bounds.Origin : Leader.GetActorLocation();
+        const FVector Forward = Leader.GetActorForwardVector();
+        const FVector Extent = IsValid(Leader.VisualMesh) ? Leader.VisualMesh->Bounds.BoxExtent : FVector(50.);
+        const double Length = FVector::DotProduct(Forward.GetAbs(), Extent) * 0.65;
+        FCollisionQueryParams Query(SCENE_QUERY_STAT(FishCameraReveal), false, &Leader);
+        bool bBlocked = false;
+        for (double Offset : { 0., Length, -Length })
+        {
+            const FVector Target = Center + Forward * Offset;
+            const FVector Start = Player->PlayerCameraManager->GetCameraCacheView().ProjectionMode == ECameraProjectionMode::Orthographic
+                ? Target + ViewDirection * FVector::DotProduct(Camera - Target, ViewDirection) : Camera;
+            FHitResult Hit;
+            if (Leader.GetWorld()->LineTraceSingleByChannel(Hit, Start, Target, ECC_Visibility, Query))
+            {
+                bBlocked = true;
+                break;
+            }
+        }
+        auto* Collection = Parameters.Get();
+        UKismetMaterialLibrary::SetScalarParameterValue(&Leader, Collection, TEXT("RevealAmount"), bBlocked ? 1.f : 0.f);
+        UKismetMaterialLibrary::SetVectorParameterValue(&Leader, Collection, TEXT("LeaderPosition"), FLinearColor(Center));
+        UKismetMaterialLibrary::SetVectorParameterValue(&Leader, Collection, TEXT("CameraForward"), FLinearColor(ViewDirection));
+    }
+
     // [DEBUG] 只有明确指定开关的独立测试进程才自动控制、截图或退出。
     bool Is3DSmoke()
     {
@@ -326,6 +367,7 @@ void ABoids3DLeaderPawn::Tick(float DeltaSeconds)
     SetActorLocation(Move.Position, false);
     ActualVelocity = (GetActorLocation() - Before) / DeltaSeconds;
     TravelledDistance += FVector::Distance(Before, GetActorLocation());
+    UpdateCameraReveal(*this);
 }
 
 // 实例只负责显示和投影；每条鱼的阻挡由三维查询球统一处理。

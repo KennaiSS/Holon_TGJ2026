@@ -1,4 +1,5 @@
 #include "Boids3DLabActors.h"
+#include "FishLevelFlow.h"
 #include "Boids2DMath.h"
 #include "Camera/CameraComponent.h"
 #include "Camera/PlayerCameraManager.h"
@@ -309,6 +310,23 @@ void ABoids3DLeaderPawn::ResetLeader()
     EffectiveCruiseSpeed = FMath::Max(0.f, CruiseSpeed);
     ActualVelocity = DesiredDirection * EffectiveCruiseSpeed;
     TravelledDistance = AccumulatedTurn = 0.;
+}
+
+void ABoids3DLeaderPawn::SetLevelStart(const FTransform& Start)
+{
+    InitialLocation = Start.GetLocation();
+    InitialYaw = Start.Rotator().Yaw;
+    bInitialized = true;
+    ResetLeader();
+    if (IsValid(OrthoBoom))
+    {
+        const bool bLocationLag = OrthoBoom->bEnableCameraLag;
+        const bool bRotationLag = OrthoBoom->bEnableCameraRotationLag;
+        OrthoBoom->bEnableCameraLag = OrthoBoom->bEnableCameraRotationLag = false;
+        OrthoBoom->TickComponent(0.f, LEVELTICK_All, nullptr);
+        OrthoBoom->bEnableCameraLag = bLocationLag;
+        OrthoBoom->bEnableCameraRotationLag = bRotationLag;
+    }
 }
 
 void ABoids3DLeaderPawn::Tick(float DeltaSeconds)
@@ -903,11 +921,13 @@ void ABoids3DPlayerController::BeginPlay()
     Mode.SetHideCursorDuringCapture(false);
     Mode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
     SetInputMode(Mode);
+    if (auto* Flow = UFishLevelFlowSubsystem::Get(this)) { Flow->PrepareArrival(this); }
 }
 
 void ABoids3DPlayerController::PlayerTick(float DeltaSeconds)
 {
     Super::PlayerTick(DeltaSeconds);
+    if (auto* Flow = UFishLevelFlowSubsystem::Get(this); Flow && Flow->IsTransitioning()) { return; }
     if (!bGameViewportFocused && IsLocalController())
     {
         if (auto* Viewport = GetWorld()->GetGameViewport())
@@ -1106,6 +1126,7 @@ void ABoids3DGameMode::StartPlay()
 {
     if (Is3DSmoke()) { FApp::SetUseFixedTimeStep(true); FApp::SetFixedDeltaTime(1. / 60.); }
     Super::StartPlay();
+    if (auto* Flow = UFishLevelFlowSubsystem::Get(this)) { Flow->InitializeLevel(GetWorld()); }
 }
 
 // 优先使用地图里的首领，避免默认 AI 或二次生成造成重叠卡住。

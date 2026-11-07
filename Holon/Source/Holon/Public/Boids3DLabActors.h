@@ -66,6 +66,7 @@ public:
     UFUNCTION(BlueprintPure, Category = "Fish|Formation")
     float GetEffectiveCruiseSpeed() const { return EffectiveCruiseSpeed; }
     void ResetLeader();
+    void SetLevelStart(const FTransform& Start);
     void SetEnemyAcceleration(AActor* Source, const FVector& Acceleration);
     void ClearEnemyAcceleration(AActor* Source);
     void ClearEnemyEffects();

@@ -1,4 +1,5 @@
 #include "FishEnemyActors.h"
+#include "NiagaraComponent.h"
 #include "CollisionQueryParams.h"
 #include "CollisionShape.h"
 #include "Components/InputComponent.h"
@@ -40,6 +41,11 @@ AFishEnemyActor::AFishEnemyActor()
     VisualMesh->SetCanEverAffectNavigation(false);
     WaterEffects = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("EnemyWaterEffects"));
     CapturedFishVisuals = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("CapturedFishVisuals"));
+    LocalDistortion = CreateDefaultSubobject<UNiagaraComponent>(TEXT("EnemyDistortion"));
+    LocalDistortion->SetupAttachment(Body);
+    LocalDistortion->SetAutoActivate(false);
+    LocalDistortion->SetAutoDestroy(false);
+    LocalDistortion->SetCastShadow(false);
     for (auto* Effect : { WaterEffects.Get(), CapturedFishVisuals.Get() })
     {
         Effect->SetupAttachment(Body);
@@ -322,7 +328,7 @@ void AFishEnemyActor::StepEnemy(float Step)
 
 void AFishEnemyActor::DrawTelegraphs() const
 {
-    if (!bShowAttackTelegraphs || !IsAllowed() || (Phase != EFishEnemyPhase::Warning && Phase != EFishEnemyPhase::Attacking)) { return; }
+    if (!bShowAttackTelegraphs || !IsAllowed() || !School->bDrawCollision || (Phase != EFishEnemyPhase::Warning && Phase != EFishEnemyPhase::Attacking)) { return; }
     const FColor Color = Phase == EFishEnemyPhase::Warning ? FColor::Yellow : FColor::Red;
     if (Kind == EFishEnemyKind::Suction)
     {
@@ -362,6 +368,7 @@ void AFishEnemyActor::Tick(float DeltaSeconds)
 
 void AFishEnemyActor::ResetEnemy()
 {
+    ResetPresentation();
     ClearForces();
     Phase = EFishEnemyPhase::Idle;
     PhaseElapsed = 0.f;
@@ -412,6 +419,12 @@ void AFishEnemyTestArea::BeginPlay()
 
 void AFishEnemyTestArea::EnsureTestInput()
 {
+    if (!bEnableTestControls)
+    {
+        if (InputPlayer.IsValid()) { DisableInput(InputPlayer.Get()); }
+        InputPlayer.Reset();
+        return;
+    }
     auto* Player = UGameplayStatics::GetPlayerController(this, 0);
     if (!IsValid(Player)) { return; }
     if (InputPlayer.Get() != Player || !InputComponent || !Player->IsInputComponentInStack(InputComponent))
@@ -538,7 +551,7 @@ void AFishEnemyTestArea::BoostReleased() { if (bTestActive && IsValid(Leader)) {
 
 void AFishEnemyTestArea::ShowControls() const
 {
-    if (!GEngine) { return; }
+    if (!GEngine || !bEnableTestControls) { return; }
     FString Message = TEXT("Enemy test section: T enter / return");
     if (bTestActive)
     {

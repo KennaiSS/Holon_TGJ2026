@@ -7,6 +7,7 @@
 #include "Components/BoxComponent.h"
 #include "Components/SphereComponent.h"
 #include "Engine/GameInstance.h"
+#include "Engine/GameViewportClient.h"
 #include "Engine/Level.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
@@ -14,6 +15,7 @@
 #include "Kismet/GameplayStatics.h"
 #include "Misc/PackageName.h"
 #include "UObject/UnrealType.h"
+#include "Widgets/SViewport.h"
 
 namespace
 {
@@ -205,6 +207,7 @@ void UFishLevelFlowSubsystem::RestoreGameplay()
         Player->SetIgnoreMoveInput(false);
         Player->SetIgnoreLookInput(false);
         FInputModeGameAndUI Mode;
+        if (auto* Viewport = Player->GetWorld()->GetGameViewport()) { Mode.SetWidgetToFocus(Viewport->GetGameViewportWidget()); }
         Mode.SetHideCursorDuringCapture(false);
         Mode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
         Player->SetInputMode(Mode);

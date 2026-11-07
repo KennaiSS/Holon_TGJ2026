@@ -1,9 +1,13 @@
 #include "FishEnemyActors.h"
+#include "FishThreatEffects.h"
 #include "Camera/CameraComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/World.h"
+#include "Materials/Material.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "NiagaraComponent.h"
+#include "NiagaraSystem.h"
 
 namespace
 {
@@ -14,11 +18,6 @@ namespace
         if (!Transforms.IsEmpty()) { Component->BatchUpdateInstancesTransforms(0, Transforms, true, true, true); }
     }
 
-    void AddWaterStreak(TArray<FTransform>& Transforms, const FVector& Position, const FVector& Direction, double Length, double Radius)
-    {
-        if (Radius < 0.1 || Length < 0.1) { return; }
-        Transforms.Emplace(Direction.Rotation().Quaternion(), Position, FVector(Length / 100., Radius / 50., Radius / 50.));
-    }
 }
 
 void AFishEnemyActor::InitializeEffects()
@@ -33,6 +32,41 @@ void AFishEnemyActor::InitializeEffects()
             CapturedFishVisuals->SetMaterial(Index, School->FishInstances->GetMaterial(Index));
         }
     }
+    if (GetNetMode() != NM_DedicatedServer && LocalDistortion)
+    {
+        LocalDistortion->SetAsset(DistortionSystem.LoadSynchronous());
+        if (auto* Parent = DistortionMaterial.LoadSynchronous())
+        {
+            Parent->GetMaterial()->CacheShaders(EMaterialShaderPrecompileMode::Background);
+            DistortionMID = UMaterialInstanceDynamic::Create(Parent, this);
+            LocalDistortion->SetVariableMaterial(TEXT("User.EnemyDistortionMaterial"), DistortionMID);
+            DistortionMID->SetScalarParameterValue(TEXT("EnemyIntensity"), 0.f);
+            DistortionMID->SetScalarParameterValue(TEXT("Step"), Kind == EFishEnemyKind::Suction ? 16.f : (Kind == EFishEnemyKind::Charge ? 12.f : 8.f));
+            DistortionMID->SetScalarParameterValue(TEXT("NoiseIntensity"), 0.2f);
+            DistortionMID->SetScalarParameterValue(TEXT("Str"), Kind == EFishEnemyKind::Suction ? 0.18f : (Kind == EFishEnemyKind::Charge ? -0.22f : -0.1f));
+            DistortionMID->SetScalarParameterValue(TEXT("EnemyStretch"), Kind == EFishEnemyKind::Charge ? 2.5f : 1.f);
+            DistortionMID->SetScalarParameterValue(TEXT("LocalRadius"), Kind == EFishEnemyKind::Suction ? 0.35f : (Kind == EFishEnemyKind::Charge ? 0.23f : 0.12f));
+        }
+    }
+}
+
+void AFishEnemyActor::HideDistortion()
+{
+    LocalEffectIntensity = 0.f;
+    if (DistortionMID) { DistortionMID->SetScalarParameterValue(TEXT("EnemyIntensity"), 0.f); }
+    if (LocalDistortion)
+    {
+        LocalDistortion->SetVisibility(false);
+        if (LocalDistortion->IsActive()) { LocalDistortion->DeactivateImmediate(); }
+    }
+}
+
+void AFishEnemyActor::ResetPresentation()
+{
+    HideDistortion();
+    ImpactAge = 1.f;
+    CaptureVisuals.Reset();
+    if (CapturedFishVisuals) { CapturedFishVisuals->ClearInstances(); }
 }
 
 int32 AFishEnemyActor::CaptureFish(const TArray<int32>& FishIds, int32 Limit)
@@ -95,69 +129,36 @@ void AFishEnemyActor::UpdateEffects(float DeltaSeconds)
     CaptureVisuals.RemoveAll([](const FEnemyCapturedVisual& Visual) { return Visual.Age >= 0.24f; });
     UpdateEffectInstances(CapturedFishVisuals, CapturedTransforms);
 
-    TArray<FTransform> WaterTransforms;
-    WaterEffects->SetVisibility(WaterEffectMaterial != nullptr && bActive);
-    if (WaterEffectMaterial && bActive)
+    WaterEffects->SetVisibility(false);
+    if (WaterEffects->GetInstanceCount() > 0) { WaterEffects->ClearInstances(); }
+    const auto* Presentation = IsValid(School) && IsValid(School->Leader) ? School->Leader->ThreatEffects.Get() : nullptr;
+    const bool bVisible = bActive && Presentation && !Presentation->bEffectsSuppressed;
+    if (!bVisible || !DistortionMID || !DistortionMID->GetMaterial()->IsComplete() || !LocalDistortion || !LocalDistortion->GetAsset())
     {
-        FVector Right = GetActorRightVector();
-        FVector Up = GetActorUpVector();
-        if (IsValid(School->Leader->OrthoCamera))
-        {
-            Right = School->Leader->OrthoCamera->GetRightVector();
-            Up = School->Leader->OrthoCamera->GetUpVector();
-        }
-        const FVector Mouth = GetMouthPosition();
-        if (Kind == EFishEnemyKind::Suction && (bWarning || bAttacking))
-        {
-            const double RingRadius = AttackRadius * (0.6 + 0.15 * FMath::Sin(Time * 10.));
-            for (int32 Index = 0; Index < 24; ++Index)
-            {
-                const double Angle = Index * 2. * PI / 24.;
-                const FVector Radial = Right * FMath::Cos(Angle) + Up * FMath::Sin(Angle);
-                const FVector Tangent = -Right * FMath::Sin(Angle) + Up * FMath::Cos(Angle);
-                AddWaterStreak(WaterTransforms, Mouth + Radial * RingRadius, Tangent, 24., 5.);
-            }
-            if (bAttacking)
-            {
-                const auto Directions = FishBoids3D::FibonacciDirections(32);
-                for (int32 Index = 0; Index < Directions.Num(); ++Index)
-                {
-                    for (int32 Layer = 0; Layer < 2; ++Layer)
-                    {
-                        const double Travel = Index * 0.61803398875 + Layer * 0.5 - Time * 0.9;
-                        const double PhaseOffset = Travel - FMath::FloorToDouble(Travel);
-                        const double Distance = FMath::Lerp(double(AttackRadius) * 0.4, double(SuctionRadius), PhaseOffset);
-                        const double Size = 1. - PhaseOffset * 0.45;
-                        AddWaterStreak(WaterTransforms, Mouth + Directions[Index] * Distance, -Directions[Index],
-                            65. * Size, 6. * Size);
-                    }
-                }
-            }
-        }
-        if (ImpactAge < 0.4f)
-        {
-            const double Progress = ImpactAge / 0.4;
-            const double Radius = 55. + Progress * (Kind == EFishEnemyKind::Charge ? 380. : 100.);
-            for (int32 Index = 0; Index < 24; ++Index)
-            {
-                const double Angle = Index * 2. * PI / 24.;
-                const FVector Radial = Right * FMath::Cos(Angle) + Up * FMath::Sin(Angle);
-                AddWaterStreak(WaterTransforms, ImpactOrigin + Radial * Radius, Radial,
-                    55. * (1. - Progress), 9. * (1. - Progress));
-            }
-        }
-        if (Kind == EFishEnemyKind::Charge)
-        {
-            for (const auto& State : School->GetStates())
-            {
-                if (!ScatteredFish.Contains(State.Id) || State.EnemyDisruptionTime <= 0.) { continue; }
-                const double Speed = State.EnemyVelocity.Size();
-                if (Speed < 25.) { continue; }
-                const FVector Direction = State.EnemyVelocity / Speed;
-                const double Length = FMath::Clamp(Speed * 0.14, 20., 110.);
-                AddWaterStreak(WaterTransforms, State.Position - Direction * Length * 0.65, Direction, Length, 4.);
-            }
-        }
+        HideDistortion();
+        return;
     }
-    UpdateEffectInstances(WaterEffects, WaterTransforms);
+    const float Duration = Kind == EFishEnemyKind::Charge ? 0.4f : 0.15f;
+    const float Impact = Kind == EFishEnemyKind::Suction ? 0.f : FMath::Clamp(1.f - ImpactAge / Duration, 0.f, 1.f);
+    const float Target = FMath::Max(Impact, bAttacking ? 0.75f : (bWarning ? 0.18f : 0.f));
+    LocalEffectIntensity = FMath::FInterpTo(LocalEffectIntensity, Target, DeltaSeconds, Target > LocalEffectIntensity ? 25.f : 12.f);
+    if (LocalEffectIntensity < 0.005f)
+    {
+        HideDistortion();
+        return;
+    }
+    const FVector Mouth = GetMouthPosition();
+    DistortionMID->SetScalarParameterValue(TEXT("EnemyIntensity"), LocalEffectIntensity);
+    DistortionMID->SetVectorParameterValue(TEXT("MouthPosition"), FLinearColor(Mouth));
+    FVector2D Axis(1., 0.);
+    if (IsValid(School->Leader->OrthoCamera))
+    {
+        Axis = FVector2D(FVector::DotProduct(GetActorForwardVector(), School->Leader->OrthoCamera->GetRightVector()),
+            -FVector::DotProduct(GetActorForwardVector(), School->Leader->OrthoCamera->GetUpVector())).GetSafeNormal();
+    }
+    DistortionMID->SetVectorParameterValue(TEXT("LocalAxis"), FLinearColor(Axis.X, Axis.Y, 0.f));
+    LocalDistortion->SetWorldLocation(Mouth);
+    LocalDistortion->SetWorldScale3D(FVector(Kind == EFishEnemyKind::Suction ? 3.f : (Kind == EFishEnemyKind::Charge ? 1.8f : 0.8f)));
+    LocalDistortion->SetVisibility(true);
+    if (!LocalDistortion->IsActive() || LocalDistortion->IsComplete()) { LocalDistortion->Activate(true); }
 }

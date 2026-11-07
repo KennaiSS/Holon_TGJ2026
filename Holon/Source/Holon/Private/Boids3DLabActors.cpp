@@ -1,5 +1,6 @@
 #include "Boids3DLabActors.h"
 #include "FishLevelFlow.h"
+#include "FishThreatEffects.h"
 #include "Boids2DMath.h"
 #include "Camera/CameraComponent.h"
 #include "Camera/PlayerCameraManager.h"
@@ -41,7 +42,7 @@ namespace
         if (!Parameters.IsValid())
         {
             Parameters = LoadObject<UMaterialParameterCollection>(nullptr,
-                TEXT("/Game/Holongamemap/Material/MPC_CameraReveal.MPC_CameraReveal"));
+                TEXT("/Game/Art/Environment/Materials/MPC_CameraReveal.MPC_CameraReveal"));
         }
         if (!Parameters.IsValid()) { return; }
 
@@ -226,6 +227,7 @@ namespace
 
 ABoids3DLeaderPawn::ABoids3DLeaderPawn()
 {
+    ThreatEffects = CreateDefaultSubobject<UFishThreatEffectsComponent>(TEXT("ThreatEffects"));
     PrimaryActorTick.bCanEverTick = true;
     AutoPossessAI = EAutoPossessAI::Disabled;
     AIControllerClass = nullptr;
@@ -293,6 +295,7 @@ void ABoids3DLeaderPawn::SetSteeringInput(const FVector& Direction, double Climb
 // 恢复关卡初始位置和水平朝向，同时清除转向与队形加速状态。
 void ABoids3DLeaderPawn::ResetLeader()
 {
+    if (ThreatEffects) { ThreatEffects->ResetEffects(); }
     ClearEnemyEffects();
     if (!bInitialized)
     {
@@ -928,11 +931,14 @@ void ABoids3DPlayerController::PlayerTick(float DeltaSeconds)
 {
     Super::PlayerTick(DeltaSeconds);
     if (auto* Flow = UFishLevelFlowSubsystem::Get(this); Flow && Flow->IsTransitioning()) { return; }
-    if (!bGameViewportFocused && IsLocalController())
+    auto* Leader = Cast<ABoids3DLeaderPawn>(GetPawn());
+    if (!Leader) { return; }
+    if (IsLocalController() && !IsMoveInputIgnored() && GetViewTarget() == Leader)
     {
         if (auto* Viewport = GetWorld()->GetGameViewport())
         {
-            if (const TSharedPtr<SViewport> Widget = Viewport->GetGameViewportWidget())
+            if (const TSharedPtr<SViewport> Widget = Viewport->GetGameViewportWidget(); Widget
+                && (!bGameViewportFocused || (Widget->IsHovered() && !Widget->HasKeyboardFocus() && !Widget->HasFocusedDescendants())))
             {
                 FInputModeGameAndUI Mode;
                 Mode.SetWidgetToFocus(Widget);
@@ -943,8 +949,6 @@ void ABoids3DPlayerController::PlayerTick(float DeltaSeconds)
             }
         }
     }
-    auto* Leader = Cast<ABoids3DLeaderPawn>(GetPawn());
-    if (!Leader) { return; }
     FVector2D ScreenPosition;
     bool bHasScreenPosition = GetMousePosition(ScreenPosition.X, ScreenPosition.Y);
     if (Is3DSmoke())

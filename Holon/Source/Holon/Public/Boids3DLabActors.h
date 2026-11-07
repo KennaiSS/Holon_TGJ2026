@@ -15,6 +15,7 @@ class UInstancedStaticMeshComponent;
 class USpringArmComponent;
 class UCameraComponent;
 class UMaterialInterface;
+class UFishThreatEffectsComponent;
 
 // 三种正式队形，默认使用沿轨迹跟随的一字队形。
 UENUM(BlueprintType)
@@ -78,6 +79,8 @@ public:
     TObjectPtr<USphereComponent> Body;
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Fish")
     TObjectPtr<UStaticMeshComponent> VisualMesh;
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Fish|Threat Effects")
+    TObjectPtr<UFishThreatEffectsComponent> ThreatEffects;
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Camera")
     TObjectPtr<USpringArmComponent> OrthoBoom;
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Camera")

@@ -171,6 +171,9 @@ bool FFishEnemyTestInputTest::RunTest(const FString& Parameters)
     Scene.World->AddController(Player);
     Player->PlayerInput = NewObject<UPlayerInput>(Player);
     Area->Tick(1.f / 60.f);
+    TestNull(TEXT("Normal gameplay does not register enemy test controls"), Area->FindComponentByClass<UInputComponent>());
+    Area->bEnableTestControls = true;
+    Area->Tick(1.f / 60.f);
     auto* Input = Area->FindComponentByClass<UInputComponent>();
     if (!TestNotNull(TEXT("Controls bind when the player becomes ready"), Input)) { return false; }
     TestTrue(TEXT("Test controls are registered with the player"), Player->IsInputComponentInStack(Input));

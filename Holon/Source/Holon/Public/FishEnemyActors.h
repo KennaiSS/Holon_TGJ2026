@@ -11,6 +11,8 @@ class UInstancedStaticMeshComponent;
 class UMaterialInstanceDynamic;
 class USphereComponent;
 class AFishEnemyTestArea;
+class UNiagaraComponent;
+class UNiagaraSystem;
 
 struct FEnemyCapturedVisual
 {
@@ -54,6 +56,12 @@ public:
     void SetAttacksEnabled(bool bEnabled);
     UFUNCTION(BlueprintPure, Category = "Enemy")
     FVector GetMouthPosition() const;
+    UFUNCTION(BlueprintPure, Category = "Enemy|Visual")
+    bool IsThreatActive() const { return IsAllowed() && IsActorTickEnabled(); }
+    float GetImpactAge() const { return ImpactAge; }
+    FVector GetImpactPosition() const { return ImpactOrigin; }
+    void HideDistortion();
+    void ResetPresentation();
 
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Enemy")
     TObjectPtr<USphereComponent> Body;
@@ -123,6 +131,14 @@ public:
     TObjectPtr<UInstancedStaticMeshComponent> WaterEffects;
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Enemy|Visual")
     TObjectPtr<UInstancedStaticMeshComponent> CapturedFishVisuals;
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Enemy|Visual")
+    TObjectPtr<UNiagaraComponent> LocalDistortion;
+    UPROPERTY(EditDefaultsOnly, Category = "Enemy|Visual")
+    TSoftObjectPtr<UNiagaraSystem> DistortionSystem = TSoftObjectPtr<UNiagaraSystem>(FSoftObjectPath(TEXT("/Game/Art/VFX/Enemies/Niagara/NS_EnemyDistortion.NS_EnemyDistortion")));
+    UPROPERTY(EditDefaultsOnly, Category = "Enemy|Visual")
+    TSoftObjectPtr<UMaterialInterface> DistortionMaterial = TSoftObjectPtr<UMaterialInterface>(FSoftObjectPath(TEXT("/Game/Art/VFX/Enemies/Materials/M_EnemyLocalDistortion.M_EnemyLocalDistortion")));
+    UPROPERTY(Transient, VisibleAnywhere, BlueprintReadOnly, Category = "Enemy|Visual")
+    float LocalEffectIntensity = 0.f;
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Enemy")
     int32 CapturedThisAttack = 0;
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Enemy")
@@ -162,6 +178,8 @@ private:
     float ImpactAge = 1.f;
     UPROPERTY()
     TObjectPtr<UMaterialInstanceDynamic> VisualMaterial;
+    UPROPERTY(Transient)
+    TObjectPtr<UMaterialInstanceDynamic> DistortionMID;
 };
 
 UCLASS(Blueprintable)
@@ -209,6 +227,8 @@ public:
     bool IsTestActive() const { return bTestActive; }
     UFUNCTION(BlueprintPure, Category = "Enemy Test")
     FVector GetLaneCenter(int32 Index) const;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Enemy Test")
+    bool bEnableTestControls = false;
     UPROPERTY(EditInstanceOnly, BlueprintReadWrite, Category = "Enemy Test")
     TArray<TObjectPtr<AFishEnemyActor>> Enemies;
     UPROPERTY(EditInstanceOnly, BlueprintReadWrite, Category = "Enemy Test")

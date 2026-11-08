@@ -67,6 +67,7 @@ private:
     void BindCamera(ABoids3DLeaderPawn* Leader);
     TMap<TWeakObjectPtr<AFishEnemyActor>, FFishThreatEncounter> Encounters;
     TWeakObjectPtr<AActor> Stage01Flow;
+    TWeakObjectPtr<AActor> Stage03Tutorial;
     TWeakObjectPtr<AActor> Stage04Flow;
     TWeakObjectPtr<UCameraComponent> BoundCamera;
     UPROPERTY(Transient)

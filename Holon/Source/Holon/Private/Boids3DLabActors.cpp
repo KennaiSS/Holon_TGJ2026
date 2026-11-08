@@ -290,6 +290,7 @@ void ABoids3DLeaderPawn::BeginPlay()
 
 void ABoids3DLeaderPawn::SetSteeringInput(const FVector& Direction, double ClimbInput)
 {
+    if (bIsDead) { return; }
     const FVector PlanarDirection(Direction.X, Direction.Y, 0.);
     if (!PlanarDirection.ContainsNaN() && !PlanarDirection.IsNearlyZero())
     {
@@ -301,6 +302,11 @@ void ABoids3DLeaderPawn::SetSteeringInput(const FVector& Direction, double Climb
 // 恢复关卡初始位置和水平朝向，同时清除转向与队形加速状态。
 void ABoids3DLeaderPawn::ResetLeader()
 {
+    if (bIsDead)
+    {
+        bIsDead = false;
+        SetActorEnableCollision(bCollisionEnabledBeforeDeath);
+    }
     if (ThreatEffects) { ThreatEffects->ResetEffects(); }
     ClearEnemyEffects();
     if (!bInitialized)
@@ -319,6 +325,26 @@ void ABoids3DLeaderPawn::ResetLeader()
     EffectiveCruiseSpeed = FMath::Max(0.f, CruiseSpeed);
     ActualVelocity = DesiredDirection * EffectiveCruiseSpeed;
     TravelledDistance = AccumulatedTurn = 0.;
+}
+
+// [死亡核心] 停止首领移动并交给关卡流程；保留 Pawn，避免相机失去目标。
+bool ABoids3DLeaderPawn::KillByEnemy(AActor* Killer)
+{
+    if (bIsDead) { return false; }
+    UFishLevelFlowSubsystem* Flow = UFishLevelFlowSubsystem::Get(this);
+    if (Flow && !Flow->CanLeaderDie(this)) { return false; }
+    bIsDead = true;
+    bCollisionEnabledBeforeDeath = GetActorEnableCollision();
+    SetActorEnableCollision(false);
+    ActualVelocity = FVector::ZeroVector;
+    EffectiveCruiseSpeed = 0.f;
+    PitchInput = 0.;
+    ClearEnemyEffects();
+    if (ThreatEffects) { ThreatEffects->ResetEffects(); }
+    // Actor Tick 保持原设置；死状态使移动早退，输入锁由 Flow 统一管理。
+    if (Flow) { Flow->HandleLeaderDeath(this); }
+    OnLeaderDied(Killer);
+    return true;
 }
 
 void ABoids3DLeaderPawn::SetLevelStart(const FTransform& Start)
@@ -341,6 +367,7 @@ void ABoids3DLeaderPawn::SetLevelStart(const FTransform& Start)
 void ABoids3DLeaderPawn::Tick(float DeltaSeconds)
 {
     Super::Tick(DeltaSeconds);
+    if (bIsDead) { return; }
     if (DeltaSeconds <= 0.f || !FMath::IsFinite(DeltaSeconds)) { return; }
     const float Step = FMath::Min(DeltaSeconds, 0.133333f);
     const FRotator Current = GetActorRotation();
@@ -955,7 +982,7 @@ void ABoids3DPlayerController::PlayerTick(float DeltaSeconds)
     Super::PlayerTick(DeltaSeconds);
     if (auto* Flow = UFishLevelFlowSubsystem::Get(this); Flow && Flow->IsTransitioning()) { return; }
     auto* Leader = Cast<ABoids3DLeaderPawn>(GetPawn());
-    if (!Leader) { return; }
+    if (!Leader || Leader->IsDead()) { return; }
     if (IsLocalController() && !IsMoveInputIgnored() && GetViewTarget() == Leader)
     {
         if (auto* Viewport = GetWorld()->GetGameViewport())
@@ -1178,7 +1205,7 @@ bool ABoids3DSchoolActor::AddFishToSchool(
 
     // 检查运行环境、输入和容量。
     if (!World || !World->IsGameWorld() ||
-        !IsValid(Leader) || !IsValid(FishInstances) ||
+        !IsValid(Leader) || Leader->IsDead() || !IsValid(FishInstances) ||
         !FishInstances->GetStaticMesh() ||
         States.Num() >= 512 ||
         WorldPosition.ContainsNaN() ||

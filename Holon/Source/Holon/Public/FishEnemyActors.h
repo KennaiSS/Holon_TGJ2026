@@ -150,6 +150,8 @@ private:
     bool ResolveSchool();
     bool IsAllowed() const;
     bool FindTarget(FVector& OutTarget) const;
+    // [首领捕食] 用捕食球的相对运动扫掠检测独行首领，只在本次攻击具有资格时调用死亡入口。
+    bool TryKillLeaderAlongSegment(FVector Start, FVector End, float Radius, float LeaderDeltaTime);
     void StepEnemy(float Step);
     void BeginStrike();
     void FinishStrike();
@@ -167,6 +169,8 @@ private:
     FVector PendingImpactStart = FVector::ZeroVector;
     double TickAccumulator = 0.;
     int32 CaptureLimit = 0;
+    // [首领捕食] 进入本次警告时锁存；期间出现跟随成员后只会取消，不会再次开启。
+    bool bCanKillLeaderThisAttack = false;
     bool bScattered = false;
     bool bHasHome = false;
     FRandomStream Random;

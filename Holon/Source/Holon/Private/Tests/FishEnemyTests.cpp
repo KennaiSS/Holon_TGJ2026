@@ -533,4 +533,151 @@ bool FFishDefenseLeaderCenteredTest::RunTest(const FString& Parameters)
     return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFishLeaderDeathCoreTest, "Holon.Enemies.LeaderDeathCore",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+// [回归测试] 死亡停止游动但保留 Pawn；重复命中幂等，重置可以恢复。
+bool FFishLeaderDeathCoreTest::RunTest(const FString& Parameters)
+{
+    FEnemyWorld Scene;
+    const FVector Before = Scene.Leader->GetActorLocation();
+    TestTrue(TEXT("First lethal hit marks the leader dead"), Scene.Leader->KillByEnemy(nullptr));
+    TestTrue(TEXT("Leader exposes its dead state"), Scene.Leader->IsDead());
+    TestTrue(TEXT("Death retains the actor for camera and school references"), IsValid(Scene.Leader));
+    TestTrue(TEXT("Dead leader reports zero actual velocity"), Scene.Leader->GetVelocity().IsZero());
+    TestFalse(TEXT("Repeated hits cannot fire death twice"), Scene.Leader->KillByEnemy(nullptr));
+    Scene.Leader->SetSteeringInput(FVector::RightVector, 1.);
+    Scene.Leader->Tick(0.1f);
+    TestTrue(TEXT("Dead leader stays at the hit position"), Scene.Leader->GetActorLocation().Equals(Before));
+    TestEqual(TEXT("Dead leader ignores steering"), Scene.Leader->GetPitchInput(), 0.);
+    int32 Id = INDEX_NONE;
+    TestFalse(TEXT("A delayed recruitment cannot resurrect the dead school"),
+        Scene.School->AddFishToSchool(Before, FVector::ForwardVector, Id));
+    Scene.Leader->ResetLeader();
+    TestFalse(TEXT("Reset clears the dead state"), Scene.Leader->IsDead());
+    TestTrue(TEXT("Reset restores original actor collision"), Scene.Leader->GetActorEnableCollision());
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFishLeaderPredationTest, "Holon.Enemies.UnprotectedLeader",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+// [回归测试] 空鱼群仍能被追击；只有真实捕食命中致死，吸力范围不等于嘴部。
+bool FFishLeaderPredationTest::RunTest(const FString& Parameters)
+{
+    {
+        FEnemyWorld Scene;
+        Scene.Cluster(0);
+        auto* Enemy = Scene.Enemy<AFishSmallEnemy>();
+        TestTrue(TEXT("Small enemy targets an unprotected leader"), Enemy->RequestAttack());
+        Scene.TickEnemy(Enemy, 70);
+        TestTrue(TEXT("Small capture sweep kills an unprotected leader"), Scene.Leader->IsDead());
+        const int32 Attacks = Enemy->AttackCount;
+        Scene.TickEnemy(Enemy, 240);
+        TestEqual(TEXT("Enemies stop attacking after death"), Enemy->AttackCount, Attacks);
+    }
+    {
+        FEnemyWorld Scene;
+        Scene.Cluster(0);
+        auto* Enemy = Scene.Enemy<AFishSmallEnemy>();
+        Enemy->AttackSpeed = 100000.f;
+        Enemy->RequestAttack();
+        Scene.TickEnemy(Enemy, 24);
+        TestTrue(TEXT("A fast attack cannot tunnel through the leader between frames"), Scene.Leader->IsDead());
+    }
+    {
+        FEnemyWorld Scene;
+        Scene.Cluster(0);
+        auto* Enemy = Scene.Enemy<AFishChargeEnemy>();
+        TestTrue(TEXT("Charge targets an empty school leader"), Enemy->RequestAttack());
+        Scene.TickEnemy(Enemy, 100);
+        TestTrue(TEXT("Charge capture sweep kills on direct contact"), Scene.Leader->IsDead());
+    }
+    {
+        FEnemyWorld Scene;
+        Scene.Cluster(0);
+        Scene.Leader->SetActorLocation(FVector(1000., 0., 1000.));
+        auto* Enemy = Scene.Enemy<AFishSuctionEnemy>();
+        TestTrue(TEXT("Whale targets an unprotected leader"), Enemy->RequestAttack());
+        Scene.TickEnemy(Enemy, 95);
+        TestFalse(TEXT("Suction influence alone is not a lethal hit"), Scene.Leader->IsDead());
+        Scene.Leader->SetActorLocation(Enemy->GetMouthPosition() + FVector(50., 0., 0.));
+        Scene.TickEnemy(Enemy, 5);
+        TestTrue(TEXT("Whale mouth contact is lethal"), Scene.Leader->IsDead());
+    }
+    {
+        FEnemyWorld Scene;
+        Scene.Cluster(0);
+        auto* Enemy = Scene.Enemy<AFishSmallEnemy>();
+        Enemy->RequestAttack();
+        Scene.TickEnemy(Enemy, 22);
+        Scene.Leader->SetActorLocation(FVector(500., 2000., 1000.));
+        Scene.TickEnemy(Enemy, 50);
+        TestFalse(TEXT("A missed attack never kills by proximity or lock-on alone"), Scene.Leader->IsDead());
+    }
+    {
+        FEnemyWorld Scene;
+        Scene.Cluster(0);
+        Scene.Leader->CruiseSpeed = 800.f;
+        Scene.Leader->ResetLeader();
+        auto* Enemy = Scene.Enemy<AFishSmallEnemy>();
+        Enemy->RequestAttack();
+        Scene.TickEnemy(Enemy, 80);
+        TestFalse(TEXT("An empty school cannot grant group speed protection"), Enemy->bSpeedEvaded);
+        TestTrue(TEXT("Speed alone cannot negate a real hit on the lone leader"), Scene.Leader->IsDead());
+    }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFishLeaderLastFollowerGraceTest, "Holon.Enemies.LastFollowerGrace",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+// [回归测试] 吃掉最后一鱼不连杀；重新招到鱼后，本次攻击也不能重复结算首领。
+bool FFishLeaderLastFollowerGraceTest::RunTest(const FString& Parameters)
+{
+    {
+        FEnemyWorld Scene;
+        Scene.Cluster(1);
+        auto* Enemy = Scene.Enemy<AFishSmallEnemy>();
+        Enemy->RequestAttack();
+        Scene.TickEnemy(Enemy, 70);
+        TestEqual(TEXT("The last follower is eaten"), Scene.School->GetFollowerCount(), 0);
+        TestFalse(TEXT("Losing the last follower does not kill on the same strike"), Scene.Leader->IsDead());
+        Enemy->ResetEnemy();
+        TestTrue(TEXT("A new attack can target the now-unprotected leader"), Enemy->RequestAttack());
+        Scene.TickEnemy(Enemy, 70);
+        TestTrue(TEXT("The next successful strike is lethal"), Scene.Leader->IsDead());
+    }
+    {
+        FEnemyWorld Scene;
+        Scene.Cluster(1);
+        auto* Enemy = Scene.Enemy<AFishChargeEnemy>();
+        Enemy->RequestAttack();
+        Scene.TickEnemy(Enemy, 110);
+        TestEqual(TEXT("Charge can eat the final follower"), Scene.School->GetFollowerCount(), 0);
+        TestFalse(TEXT("The continuing charge does not also kill the leader"), Scene.Leader->IsDead());
+    }
+    {
+        FEnemyWorld Scene;
+        Scene.Cluster(1, 210.f, 350.);
+        Scene.Leader->SetActorLocation(FVector(350., 0., 1000.));
+        auto* Enemy = Scene.Enemy<AFishSuctionEnemy>();
+        Enemy->RequestAttack();
+        Scene.TickEnemy(Enemy, 110);
+        TestEqual(TEXT("Whale eats the final follower"), Scene.School->GetFollowerCount(), 0);
+        TestFalse(TEXT("The same suction does not also swallow the leader"), Scene.Leader->IsDead());
+    }
+    {
+        FEnemyWorld Scene;
+        Scene.Cluster(0);
+        auto* Enemy = Scene.Enemy<AFishSmallEnemy>();
+        Enemy->RequestAttack();
+        Scene.Cluster(1);
+        Scene.TickEnemy(Enemy, 70);
+        TestEqual(TEXT("A fish recruited during the warning can be consumed"), Scene.School->GetFollowerCount(), 0);
+        TestFalse(TEXT("Recruitment cancels leader lethality for the entire attack"), Scene.Leader->IsDead());
+    }
+    return true;
+}
+
 #endif

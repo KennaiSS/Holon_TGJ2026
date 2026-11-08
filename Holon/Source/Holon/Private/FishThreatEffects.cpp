@@ -120,6 +120,7 @@ void UFishThreatEffectsComponent::BeginPlay()
     for (TActorIterator<AActor> It(GetWorld()); It; ++It)
     {
         if (It->GetClass()->GetName() == TEXT("BP_Stage01Flow_C")) { Stage01Flow = *It; }
+        if (It->GetClass()->GetName() == TEXT("BP_Stage03DefenseTutorial_C")) { Stage03Tutorial = *It; }
         if (It->GetClass()->GetName() == TEXT("BP_Stage04Flow_C")) { Stage04Flow = *It; }
     }
 }
@@ -236,6 +237,7 @@ void UFishThreatEffectsComponent::TickComponent(float DeltaTime, ELevelTick Tick
     bEffectsSuppressed = !Leader->IsActorTickEnabled() || Player->IsMoveInputIgnored() || Player->GetViewTarget() != Leader
         || (Flow && Flow->IsTransitioning()) || !Flag(Stage01Flow.Get(), TEXT("GameStarted"), true)
         || Flag(Stage01Flow.Get(), TEXT("CS01Playing")) || bReveal || Flag(Stage01Flow.Get(), TEXT("TutorialActive"))
+        || Flag(Stage03Tutorial.Get(), TEXT("TutorialActive"))
         || Flag(Stage04Flow.Get(), TEXT("EndingStarted")) || GetWorld()->IsPaused();
     if (bEffectsSuppressed)
     {

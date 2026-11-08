@@ -363,6 +363,42 @@ bool FFishWhalePullMotionTest::RunTest(const FString& Parameters)
 }
 
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFishWhaleDefenseMotionTest, "Holon.Enemies.DefenseResistsWhale",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFishWhaleDefenseMotionTest::RunTest(const FString& Parameters)
+{
+    auto MeasurePull = [this](EFishFormation Formation)
+    {
+        FEnemyWorld Scene;
+        Scene.Cluster(12, 0.f, 1000.);
+        Scene.Leader->CruiseSpeed = 0.f;
+        Scene.Leader->ResetLeader();
+        Scene.School->SetFormation(Formation);
+        auto* Whale = Scene.Enemy<AFishSuctionEnemy>();
+        Whale->ApproachSpeed = 0.f;
+        Whale->WarningTime = 0.05f;
+        Whale->AttackDuration = 3.f;
+        const FVector Mouth = Whale->GetMouthPosition();
+        const double InitialDistance = FVector::Distance(Scene.Leader->GetActorLocation(), Mouth);
+        TestTrue(TEXT("Whale begins the suction encounter"), Whale->RequestAttack());
+        for (int32 Frame = 0; Frame < 60; ++Frame)
+        {
+            Whale->Tick(1.f / 120.f);
+            Scene.Leader->Tick(1.f / 120.f);
+            Scene.School->Tick(1.f / 120.f);
+        }
+        TestEqual(TEXT("The comparison retains the same follower count"), Scene.School->GetFollowerCount(), 12);
+        return InitialDistance - FVector::Distance(Scene.Leader->GetActorLocation(), Mouth);
+    };
+    const double LinePull = MeasurePull(EFishFormation::Line);
+    const double DefensePull = MeasurePull(EFishFormation::Defense);
+    TestTrue(TEXT("Normal formation is pulled toward the whale"), LinePull > 5.);
+    TestTrue(TEXT("Defense still allows some suction"), DefensePull > 0.);
+    TestTrue(TEXT("Defense visibly reduces actual leader displacement"), DefensePull < LinePull * 0.75);
+    return true;
+}
+
 // [队形回归测试] 验证目标围绕首领留空、奇偶人数居中，以及人数变化时只调整队尾。
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFishDefenseLeaderCenteredTest, "Holon.Formations.DefenseLeaderCentered",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)

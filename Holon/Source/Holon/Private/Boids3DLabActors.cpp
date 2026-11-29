@@ -1,4 +1,5 @@
 #include "Boids3DLabActors.h"
+#include "FishNavigationHUD.h"
 #include "FishLevelFlow.h"
 #include "FishThreatEffects.h"
 #include "Boids2DMath.h"
@@ -1132,9 +1133,18 @@ void ABoids3DPlayerController::ToggleLeader()
 }
 
 // [DEBUG] 测试数字面板和十字标记已注释，正式游玩不绘制。
+// Hidden cinematics retain discovery but must not reveal their offscreen travel path.
+void ABoids3DHUD::PostRender()
+{
+    if (!bShowHUD && NavigationRenderer) { NavigationRenderer->SuspendExploration(GetWorld()); }
+    Super::PostRender();
+}
+
 void ABoids3DHUD::DrawHUD()
 {
     Super::DrawHUD();
+    if (!NavigationRenderer) { NavigationRenderer = NewObject<UFishNavigationHUDRenderer>(this); }
+    NavigationRenderer->Draw(*this, Canvas);
     /* [DEBUG] 测试面板：需要时恢复此段绘制代码。
     if (!Canvas || !GEngine) { return; }
     ABoids3DSchoolActor* School = nullptr;

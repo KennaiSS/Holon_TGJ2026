@@ -9,6 +9,8 @@
 #include "GameFramework/HUD.h"
 #include "Boids3DLabActors.generated.h"
 
+class UFishNavigationHUDRenderer;
+
 class USphereComponent;
 class UStaticMeshComponent;
 class UInstancedStaticMeshComponent;
@@ -448,7 +450,12 @@ class HOLON_API ABoids3DHUD : public AHUD
 {
     GENERATED_BODY()
 public:
+    // Break the exploration trail while cinematic HUD visibility is disabled.
+    virtual void PostRender() override;
     virtual void DrawHUD() override;
+    // Navigation display is owned by this HUD and follows the existing cinematic visibility.
+    UPROPERTY(Transient)
+    TObjectPtr<UFishNavigationHUDRenderer> NavigationRenderer;
 };
 
 UCLASS()

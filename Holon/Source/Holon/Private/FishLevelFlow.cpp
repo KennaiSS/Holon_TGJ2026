@@ -323,6 +323,7 @@ void UFishLevelFlowSubsystem::InitializeLevel(UWorld* World)
 {
     if (!World || InitializedWorld == World) { return; }
     InitializedWorld = World;
+    bSpecialArrivalPresentationAvailable = false;
     const bool bArriving = IsDestination(World);
     const bool bRespawning = bArriving && bPendingCheckpointRespawn;
     if (!bArriving && TransitionWorld != World)
@@ -388,7 +389,11 @@ void UFishLevelFlowSubsystem::InitializeLevel(UWorld* World)
     LastDeathError.Reset();
     if (bArriving)
     {
-        if (bPendingSpecialDeath) { bSpecialDeathUsed = true; }
+        if (bPendingSpecialDeath)
+        {
+            bSpecialDeathUsed = true;
+            bSpecialArrivalPresentationAvailable = true;
+        }
         bPendingSpecialDeath = false;
         bDeathDepartureActive = false;
         DeathDriver.Reset();
@@ -397,6 +402,25 @@ void UFishLevelFlowSubsystem::InitializeLevel(UWorld* World)
         bArrivalBlackFrame = true;
         Start->SetActorTickEnabled(true);
     }
+}
+
+// Hand this arrival to the destination's Blueprint once; restore the native lock
+// first so the Blueprint saves normal gameplay state before taking its own lock.
+bool UFishLevelFlowSubsystem::ConsumeSpecialDeathArrival(const UObject* Context)
+{
+    UWorld* World = Context ? Context->GetWorld() : nullptr;
+    if (!World || InitializedWorld != World || !bSpecialArrivalPresentationAvailable
+        || !CurrentStart.IsValid() || !CurrentStart->bSpawnInitialized) { return false; }
+    bSpecialArrivalPresentationAvailable = false;
+    if (bArrivalActive && TransitionWorld == World)
+    {
+        RestoreGameplay();
+        SetFade(World, 0.f);
+        bArrivalActive = bPendingTravel = bTransitioning = false;
+        bPendingCheckpointRespawn = bPendingSpecialDeath = false;
+        CurrentStart->SetActorTickEnabled(false);
+    }
+    return true;
 }
 
 // 记录本次地图原有的小鱼名称，运行中掉队生成的新鱼不会被误记为原始拾取物。

@@ -188,6 +188,10 @@ public:
     bool IsCurrentCheckpoint(const AFishCheckpoint* CheckpointActor) const;
     UFUNCTION(BlueprintPure, Category = "Checkpoint")
     bool HasUsedSpecialDeath() const { return bSpecialDeathUsed; }
+    // A destination Blueprint may take over this one special arrival's fade/input;
+    // checkpoint reloads and ordinary travel never issue another ticket.
+    UFUNCTION(BlueprintCallable, Category = "Level Flow|Death", meta = (WorldContext = "Context"))
+    bool ConsumeSpecialDeathArrival(const UObject* Context);
     UPROPERTY(Transient, VisibleAnywhere, BlueprintReadOnly, Category = "Level Flow|Death")
     FString LastDeathError;
 
@@ -208,6 +212,7 @@ private:
     TSet<FName> OriginalRecruitableNames;
     bool bHasCheckpoint = false;
     bool bSpecialDeathUsed = false;
+    bool bSpecialArrivalPresentationAvailable = false;
     bool bDeathDepartureActive = false;
     bool bPendingCheckpointRespawn = false;
     bool bPendingSpecialDeath = false;
